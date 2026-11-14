@@ -149,6 +149,28 @@ describe('exportDB → importDB round-trip', () => {
     expect(Object.is(value.offset, -0)).toBe(true);
   });
 
+  it('round-trip preserves undefined fields, array entries, and NaN', async () => {
+    const sourceDB = uniqueDBName('rt-undefined-src');
+    const targetDB = uniqueDBName('rt-undefined-tgt');
+
+    const original = { id: 1, deletedAt: undefined, slots: ['a', undefined, 'c'], ratio: NaN };
+
+    const db = await createTestDB(sourceDB, 1, [
+      { name: 'items', keyPath: 'id', records: [{ value: original }] },
+    ]);
+    db.close();
+
+    // Go through JSON text, as a real backup file would.
+    const backup = JSON.parse(JSON.stringify(await exportDB({ dbName: sourceDB })));
+    await importDB({ dbName: targetDB, backupData: backup, strategy: 'overwrite' });
+
+    const records = await readAllFromStore(targetDB, 'items');
+    const value = records[0]!.value as typeof original;
+    expect(Object.hasOwn(value, 'deletedAt')).toBe(true);
+    expect(value).toStrictEqual(original);
+    expect(value.ratio).toBeNaN();
+  });
+
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
     const targetDB = uniqueDBName('rt-schema-tgt');

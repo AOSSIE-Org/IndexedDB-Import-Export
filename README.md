@@ -150,6 +150,7 @@ The library produces a self-describing JSON structure:
 | `RegExp` | `"regex"` | `{ "source": "...", "flags": "..." }` |
 | Plain object with its own `__type` key | `"object"` | The object's serialized fields (escapes records that would look like a tag) |
 | `NaN`, `Infinity`, `-Infinity`, `-0` | `"number"` | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"` |
+| `undefined` | `"undefined"` | `""` (keeps undefined fields and array, `Set` and `Map` entries, which JSON would drop or turn into `null`) |
 
 All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
 

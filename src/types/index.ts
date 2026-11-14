@@ -41,6 +41,7 @@ export const SERIALIZATION_TAGS = {
   TYPED_ARRAY: 'typed_array',
   OBJECT: 'object',
   NUMBER: 'number',
+  UNDEFINED: 'undefined',
 } as const;
 
 /**
@@ -57,6 +58,7 @@ export const SERIALIZATION_TAGS = {
  * - `"regex"` — RegExp (value is `{ source, flags }`)
  * - `"object"` — escaped plain object that has its own `__type` key (value is its serialized fields)
  * - `"number"`: `NaN`, `Infinity`, `-Infinity` or `-0` (value is `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"`)
+ * - `"undefined"` — undefined (value is an empty string)
  */
 export interface TaggedValue {
   __type: string;
