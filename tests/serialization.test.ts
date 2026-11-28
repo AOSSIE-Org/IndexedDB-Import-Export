@@ -293,6 +293,15 @@ describe('Blob and File serialization', () => {
     expect(await restored.text()).toBe('hello world');
   });
 
+  it('preserves File metadata when the value reports a Blob tag', async () => {
+    const file = Object.defineProperty(makeFile(), Symbol.toStringTag, { value: 'Blob' });
+    const restored = deserialize(await serializeAsync(file)) as File;
+
+    expect(restored).toBeInstanceOf(File);
+    expect(restored.name).toBe(file.name);
+    expect(restored.lastModified).toBe(file.lastModified);
+  });
+
   it('round-trips Blob and File values nested in objects, arrays, Sets, and Maps', async () => {
     const blob = makeBlob();
     const file = makeFile();

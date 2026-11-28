@@ -56,8 +56,7 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 }
 
 /**
- * Identify a Blob or File by its `Symbol.toStringTag` or, for DOM
- * implementations that omit it, by the Blob API surface.
+ * Identify a Blob or File using its `Symbol.toStringTag` and API surface.
  *
  * `instanceof` is not reliable here because IndexedDB (and `fake-indexeddb`)
  * may hand back values created by a different realm. The built-in tag is
@@ -72,19 +71,15 @@ function blobKind(value: unknown): 'blob' | 'file' | null {
   if (tag === '[object File]') {
     return 'file';
   }
-  if (tag === '[object Blob]') {
-    return 'blob';
-  }
-
-  // Some DOM implementations (including the one used by happy-dom) do not set
-  // Symbol.toStringTag on their Blob/File classes. Fall back to the Blob API
-  // surface so cross-realm and polyfilled values are still recognized.
+  // File polyfills can inherit the Blob tag or omit a tag entirely. Check for
+  // File metadata before classifying either kind of value as a Blob.
   const candidate = value as Partial<Blob> & Partial<File>;
   if (
-    typeof candidate.arrayBuffer === 'function' &&
-    typeof candidate.slice === 'function' &&
-    typeof candidate.type === 'string' &&
-    typeof candidate.size === 'number'
+    tag === '[object Blob]' ||
+    (typeof candidate.arrayBuffer === 'function' &&
+      typeof candidate.slice === 'function' &&
+      typeof candidate.type === 'string' &&
+      typeof candidate.size === 'number')
   ) {
     if (typeof candidate.name === 'string' && typeof candidate.lastModified === 'number') {
       return 'file';
