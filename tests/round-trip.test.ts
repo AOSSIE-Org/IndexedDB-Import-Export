@@ -123,6 +123,47 @@ describe('exportDB → importDB round-trip', () => {
     expect(value.samples).toEqual(original.samples);
   });
 
+  it('round-trip preserves Error, AggregateError, and DOMException values', async () => {
+    const sourceDB = uniqueDBName('rt-error-src');
+    const targetDB = uniqueDBName('rt-error-tgt');
+
+    const rootCause = new RangeError('timeout');
+    const syncError = new TypeError('sync failed');
+    Object.defineProperty(syncError, 'cause', {
+      value: rootCause,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+    const domError = new DOMException('aborted', 'AbortError');
+
+    const db = await createTestDB(sourceDB, 1, [
+      {
+        name: 'failures',
+        keyPath: 'id',
+        records: [{ value: { id: 'job-1', error: syncError, domError } }],
+      },
+    ]);
+    db.close();
+
+    const backup = JSON.parse(JSON.stringify(await exportDB({ dbName: sourceDB })));
+    await importDB({ dbName: targetDB, backupData: backup, strategy: 'overwrite' });
+
+    const records = await readAllFromStore(targetDB, 'failures');
+    expect(records).toHaveLength(1);
+    const restored = records[0]!.value as {
+      error: TypeError & { cause?: RangeError };
+      domError: DOMException;
+    };
+    expect(restored.error).toBeInstanceOf(TypeError);
+    expect(restored.error.message).toBe('sync failed');
+    expect(restored.error.cause).toBeInstanceOf(RangeError);
+    expect(restored.error.cause?.message).toBe('timeout');
+    expect(restored.domError).toBeInstanceOf(DOMException);
+    expect(restored.domError.name).toBe('AbortError');
+    expect(restored.domError.message).toBe('aborted');
+  });
+
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
     const targetDB = uniqueDBName('rt-schema-tgt');
