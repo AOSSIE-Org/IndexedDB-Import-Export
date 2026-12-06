@@ -1236,3 +1236,156 @@ describe('importDB — blocked "overwrite"', () => {
     expect(records.map((r) => r.value)).toEqual([{ id: 2, name: 'Bob' }]);
   });
 });
+
+describe('importDB envelope validation', () => {
+  async function seedThreeRecords(dbName: string): Promise<void> {
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'items',
+        keyPath: 'id',
+        records: [
+          { value: { id: 1, name: 'One' } },
+          { value: { id: 2, name: 'Two' } },
+          { value: { id: 3, name: 'Three' } },
+        ],
+      },
+    ]);
+    db.close();
+  }
+
+  it('rejects missing schema under "overwrite" without deleting existing records', async () => {
+    const dbName = uniqueDBName('val-missing-schema');
+    await seedThreeRecords(dbName);
+
+    const backup = {
+      backupVersion: 1,
+      databaseName: dbName,
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      stores: {},
+    } as unknown as ExportFormat;
+
+    await expect(importDB({ dbName, backupData: backup, strategy: 'overwrite' })).rejects.toThrow(
+      'Invalid backup: expected "schema" to be a plain object.',
+    );
+
+    const records = await readAllFromStore(dbName, 'items');
+    expect(records).toHaveLength(3);
+  });
+
+  it('rejects missing stores under "overwrite" without deleting existing records', async () => {
+    const dbName = uniqueDBName('val-missing-stores');
+    await seedThreeRecords(dbName);
+
+    const backup = {
+      backupVersion: 1,
+      databaseName: dbName,
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+    } as unknown as ExportFormat;
+
+    await expect(importDB({ dbName, backupData: backup, strategy: 'overwrite' })).rejects.toThrow(
+      'Invalid backup: expected "stores" to be a plain object.',
+    );
+
+    const records = await readAllFromStore(dbName, 'items');
+    expect(records).toHaveLength(3);
+  });
+
+  it('rejects unsupported backupVersion under "overwrite" and preserves existing records', async () => {
+    const dbName = uniqueDBName('val-bad-backup-ver');
+    await seedThreeRecords(dbName);
+
+    const backup = buildBackup({
+      backupVersion: 999,
+      schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+      stores: { items: [{ key: 99, value: { id: 99, name: 'Replaced' } }] },
+    });
+
+    await expect(importDB({ dbName, backupData: backup, strategy: 'overwrite' })).rejects.toThrow(
+      'Invalid backup: unsupported backupVersion 999 (supported: 1).',
+    );
+
+    const records = await readAllFromStore(dbName, 'items');
+    expect(records).toHaveLength(3);
+  });
+
+  it.each([null, [], 'not-an-object'])(
+    'rejects non-object backupData (%p) under "overwrite" and preserves existing records',
+    async (badInput) => {
+      const dbName = uniqueDBName('val-non-object');
+      await seedThreeRecords(dbName);
+
+      await expect(
+        importDB({
+          dbName,
+          backupData: badInput as unknown as ExportFormat,
+          strategy: 'overwrite',
+        }),
+      ).rejects.toThrow('Invalid backup: expected backupData to be a plain object.');
+
+      const records = await readAllFromStore(dbName, 'items');
+      expect(records).toHaveLength(3);
+    },
+  );
+
+  it('rejects invalid envelope under "merge" and writes nothing', async () => {
+    const dbName = uniqueDBName('val-merge-invalid');
+    await seedThreeRecords(dbName);
+
+    const backup = {
+      backupVersion: 1,
+      databaseName: dbName,
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+    } as unknown as ExportFormat;
+
+    await expect(importDB({ dbName, backupData: backup, strategy: 'merge' })).rejects.toThrow(
+      'Invalid backup: expected "stores" to be a plain object.',
+    );
+
+    const records = await readAllFromStore(dbName, 'items');
+    expect(records).toHaveLength(3);
+  });
+
+  it('does not invoke onBeforeImport when the envelope is invalid', async () => {
+    const dbName = uniqueDBName('val-hook-not-called');
+    const onBeforeImport = vi.fn(() => true);
+
+    const backup = buildBackup({ backupVersion: 2 });
+
+    await expect(
+      importDB({
+        dbName,
+        backupData: backup,
+        strategy: 'overwrite',
+        onBeforeImport,
+      }),
+    ).rejects.toThrow('Invalid backup: unsupported backupVersion 2 (supported: 1).');
+
+    expect(onBeforeImport).not.toHaveBeenCalled();
+  });
+
+  it('allows a store present in schema but absent from stores, and zero-store backups', async () => {
+    const dbName = uniqueDBName('val-empty-stores');
+
+    const backup = buildBackup({
+      schema: {
+        emptyStore: { keyPath: 'id', autoIncrement: false, indexes: [] },
+      },
+      stores: {},
+    });
+
+    await importDB({ dbName, backupData: backup, strategy: 'overwrite' });
+    expect(await readAllFromStore(dbName, 'emptyStore')).toEqual([]);
+
+    const zeroDbName = uniqueDBName('val-zero-stores');
+    await importDB({
+      dbName: zeroDbName,
+      backupData: buildBackup({ schema: {}, stores: {} }),
+      strategy: 'overwrite',
+    });
+  });
+});

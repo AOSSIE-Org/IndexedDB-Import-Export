@@ -271,6 +271,11 @@ await importDB({
 > database. Names not present in the backup are ignored, and an empty array selects nothing at all
 > — no records restored and no stores created, so under `overwrite` the result is an empty database.
 
+> **Validation:** Before running `onBeforeImport` or modifying/deleting the target database,
+> `importDB` validates that `backupData` is a plain object, `backupVersion` matches the supported
+> format version (`1`), `databaseVersion` is a positive safe integer, and `schema` and `stores` are
+> plain objects. Invalid backups are rejected immediately without touching the existing database.
+
 ### Download as JSON File
 
 ```typescript

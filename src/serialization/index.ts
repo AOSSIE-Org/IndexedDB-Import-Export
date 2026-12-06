@@ -43,7 +43,7 @@ function toArrayBuffer(bytes: Uint8Array): ArrayBuffer {
 /**
  * Check whether a value is a plain object (not an array, Date, Uint8Array, etc.).
  */
-function isPlainObject(value: unknown): value is Record<string, unknown> {
+export function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
     return false;
   }
