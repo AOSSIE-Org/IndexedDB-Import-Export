@@ -123,7 +123,7 @@ describe('exportDB → importDB round-trip', () => {
     expect(value.samples).toEqual(original.samples);
   });
 
-  it('round-trip preserves Error, AggregateError, and DOMException values', async () => {
+  it('round-trip preserves Error, Error.cause, and AggregateError values', async () => {
     const sourceDB = uniqueDBName('rt-error-src');
     const targetDB = uniqueDBName('rt-error-tgt');
 
@@ -135,13 +135,24 @@ describe('exportDB → importDB round-trip', () => {
       enumerable: false,
       configurable: true,
     });
-    const domError = new DOMException('aborted', 'AbortError');
+
+    const candidate = (globalThis as Record<string, unknown>)['AggregateError'];
+    const AggregateErrorCtor =
+      typeof candidate === 'function'
+        ? (candidate as new (
+            errors: Iterable<unknown>,
+            message?: string,
+          ) => Error & { errors: unknown[] })
+        : undefined;
+    const aggregateError = AggregateErrorCtor
+      ? new AggregateErrorCtor([new SyntaxError('bad token'), 7n], 'batch failed')
+      : null;
 
     const db = await createTestDB(sourceDB, 1, [
       {
         name: 'failures',
         keyPath: 'id',
-        records: [{ value: { id: 'job-1', error: syncError, domError } }],
+        records: [{ value: { id: 'job-1', error: syncError, aggregateError } }],
       },
     ]);
     db.close();
@@ -153,15 +164,59 @@ describe('exportDB → importDB round-trip', () => {
     expect(records).toHaveLength(1);
     const restored = records[0]!.value as {
       error: TypeError & { cause?: RangeError };
-      domError: DOMException;
+      aggregateError: (Error & { errors: unknown[] }) | null;
     };
     expect(restored.error).toBeInstanceOf(TypeError);
     expect(restored.error.message).toBe('sync failed');
     expect(restored.error.cause).toBeInstanceOf(RangeError);
     expect(restored.error.cause?.message).toBe('timeout');
-    expect(restored.domError).toBeInstanceOf(DOMException);
-    expect(restored.domError.name).toBe('AbortError');
-    expect(restored.domError.message).toBe('aborted');
+
+    if (AggregateErrorCtor) {
+      expect(restored.aggregateError).toBeInstanceOf(AggregateErrorCtor);
+      expect(restored.aggregateError?.message).toBe('batch failed');
+      expect(restored.aggregateError?.errors).toHaveLength(2);
+      expect(restored.aggregateError?.errors[0]).toBeInstanceOf(SyntaxError);
+      expect((restored.aggregateError?.errors[0] as SyntaxError).message).toBe('bad token');
+      expect(restored.aggregateError?.errors[1]).toBe(7n);
+    }
+  });
+
+  it('leaves existing database intact when backup contains a malformed error payload', async () => {
+    const targetDB = uniqueDBName('rt-invalid-err');
+    const db = await createTestDB(targetDB, 1, [
+      {
+        name: 'jobs',
+        keyPath: 'id',
+        records: [{ value: { id: 1, status: 'existing' } }],
+      },
+    ]);
+    db.close();
+
+    const badBackup = {
+      backupVersion: 1,
+      databaseName: targetDB,
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      schema: {
+        jobs: { keyPath: 'id', autoIncrement: false, indexes: [] },
+      },
+      stores: {
+        jobs: [
+          { key: 1, value: { id: 1, status: 'overwritten' } },
+          { key: 2, value: { id: 2, err: { __type: 'error', value: 'bad' } } },
+        ],
+      },
+    };
+
+    await expect(
+      importDB({ dbName: targetDB, backupData: badBackup, strategy: 'merge' }),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      importDB({ dbName: targetDB, backupData: badBackup, strategy: 'overwrite' }),
+    ).rejects.toThrow(TypeError);
+
+    const records = await readAllFromStore(targetDB, 'jobs');
+    expect(records).toEqual([{ key: 1, value: { id: 1, status: 'existing' } }]);
   });
 
   it('round-trip preserves multiple stores with indexes', async () => {

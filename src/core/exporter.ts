@@ -46,10 +46,19 @@ function readAllRecords(store: IDBObjectStore): Promise<Array<{ key: unknown; va
     request.onsuccess = () => {
       const cursor = request.result;
       if (cursor) {
-        records.push({
-          key: serialize(cursor.primaryKey),
-          value: serialize(cursor.value),
-        });
+        try {
+          records.push({
+            key: serialize(cursor.primaryKey),
+            value: serialize(cursor.value),
+          });
+        } catch (error) {
+          reject(
+            error instanceof Error
+              ? error
+              : new Error(`Failed to serialize record in store "${store.name}": ${String(error)}`),
+          );
+          return;
+        }
         cursor.continue();
       } else {
         resolve(records);
