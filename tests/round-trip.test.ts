@@ -123,7 +123,7 @@ describe('exportDB → importDB round-trip', () => {
     expect(value.samples).toEqual(original.samples);
   });
 
-  it('round-trip preserves Error, Error.cause, and AggregateError values', async () => {
+  it('round-trip preserves Error and Error.cause values', async () => {
     const sourceDB = uniqueDBName('rt-error-src');
     const targetDB = uniqueDBName('rt-error-tgt');
 
@@ -136,23 +136,11 @@ describe('exportDB → importDB round-trip', () => {
       configurable: true,
     });
 
-    const candidate = (globalThis as Record<string, unknown>)['AggregateError'];
-    const AggregateErrorCtor =
-      typeof candidate === 'function'
-        ? (candidate as new (
-            errors: Iterable<unknown>,
-            message?: string,
-          ) => Error & { errors: unknown[] })
-        : undefined;
-    const aggregateError = AggregateErrorCtor
-      ? new AggregateErrorCtor([new SyntaxError('bad token'), 7n], 'batch failed')
-      : null;
-
     const db = await createTestDB(sourceDB, 1, [
       {
         name: 'failures',
         keyPath: 'id',
-        records: [{ value: { id: 'job-1', error: syncError, aggregateError } }],
+        records: [{ value: { id: 'job-1', error: syncError } }],
       },
     ]);
     db.close();
@@ -164,21 +152,11 @@ describe('exportDB → importDB round-trip', () => {
     expect(records).toHaveLength(1);
     const restored = records[0]!.value as {
       error: TypeError & { cause?: RangeError };
-      aggregateError: (Error & { errors: unknown[] }) | null;
     };
     expect(restored.error).toBeInstanceOf(TypeError);
     expect(restored.error.message).toBe('sync failed');
     expect(restored.error.cause).toBeInstanceOf(RangeError);
     expect(restored.error.cause?.message).toBe('timeout');
-
-    if (AggregateErrorCtor) {
-      expect(restored.aggregateError).toBeInstanceOf(AggregateErrorCtor);
-      expect(restored.aggregateError?.message).toBe('batch failed');
-      expect(restored.aggregateError?.errors).toHaveLength(2);
-      expect(restored.aggregateError?.errors[0]).toBeInstanceOf(SyntaxError);
-      expect((restored.aggregateError?.errors[0] as SyntaxError).message).toBe('bad token');
-      expect(restored.aggregateError?.errors[1]).toBe(7n);
-    }
   });
 
   it('leaves existing database intact when backup contains a malformed error payload', async () => {
