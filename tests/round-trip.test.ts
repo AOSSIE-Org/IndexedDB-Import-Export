@@ -123,6 +123,80 @@ describe('exportDB → importDB round-trip', () => {
     expect(value.samples).toEqual(original.samples);
   });
 
+  it('round-trip preserves Error and Error.cause values', async () => {
+    const sourceDB = uniqueDBName('rt-error-src');
+    const targetDB = uniqueDBName('rt-error-tgt');
+
+    const rootCause = new RangeError('timeout');
+    const syncError = new TypeError('sync failed');
+    Object.defineProperty(syncError, 'cause', {
+      value: rootCause,
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+
+    const db = await createTestDB(sourceDB, 1, [
+      {
+        name: 'failures',
+        keyPath: 'id',
+        records: [{ value: { id: 'job-1', error: syncError } }],
+      },
+    ]);
+    db.close();
+
+    const backup = JSON.parse(JSON.stringify(await exportDB({ dbName: sourceDB })));
+    await importDB({ dbName: targetDB, backupData: backup, strategy: 'overwrite' });
+
+    const records = await readAllFromStore(targetDB, 'failures');
+    expect(records).toHaveLength(1);
+    const restored = records[0]!.value as {
+      error: TypeError & { cause?: RangeError };
+    };
+    expect(restored.error).toBeInstanceOf(TypeError);
+    expect(restored.error.message).toBe('sync failed');
+    expect(restored.error.cause).toBeInstanceOf(RangeError);
+    expect(restored.error.cause?.message).toBe('timeout');
+  });
+
+  it('leaves existing database intact when backup contains a malformed error payload', async () => {
+    const targetDB = uniqueDBName('rt-invalid-err');
+    const db = await createTestDB(targetDB, 1, [
+      {
+        name: 'jobs',
+        keyPath: 'id',
+        records: [{ value: { id: 1, status: 'existing' } }],
+      },
+    ]);
+    db.close();
+
+    const badBackup = {
+      backupVersion: 1,
+      databaseName: targetDB,
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      schema: {
+        jobs: { keyPath: 'id', autoIncrement: false, indexes: [] },
+      },
+      stores: {
+        jobs: [
+          { key: 1, value: { id: 1, status: 'overwritten' } },
+          { key: 2, value: { id: 2, err: { __type: 'error', value: 'bad' } } },
+        ],
+      },
+    };
+
+    await expect(
+      importDB({ dbName: targetDB, backupData: badBackup, strategy: 'merge' }),
+    ).rejects.toThrow(TypeError);
+    await expect(
+      importDB({ dbName: targetDB, backupData: badBackup, strategy: 'overwrite' }),
+    ).rejects.toThrow(TypeError);
+
+    const records = await readAllFromStore(targetDB, 'jobs');
+    expect(records).toEqual([{ key: 1, value: { id: 1, status: 'existing' } }]);
+  });
+
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
     const targetDB = uniqueDBName('rt-schema-tgt');
