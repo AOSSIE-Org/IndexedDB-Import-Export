@@ -502,26 +502,36 @@ export async function importDB(options: ImportOptions): Promise<void> {
     // Open a single readwrite transaction across all target stores
     const transaction = db.transaction(targetStores, 'readwrite');
 
-    const insertPromises = targetStores.map((storeName) => {
-      const store = transaction.objectStore(storeName);
-      const records = stores[storeName] ?? [];
-      return insertRecords(store, records, strategy);
-    });
-
-    await Promise.all(insertPromises);
-
-    // Wait for the transaction to complete
-    await new Promise<void>((resolve, reject) => {
+    const completion = new Promise<void>((resolve, reject) => {
       transaction.oncomplete = () => {
         resolve();
-      };
-      transaction.onerror = () => {
-        reject(new Error(`Import transaction failed: ${String(transaction.error)}`));
       };
       transaction.onabort = () => {
         reject(new Error(`Import transaction aborted: ${String(transaction.error)}`));
       };
     });
+
+    try {
+      const insertPromises = targetStores.map((storeName) => {
+        const store = transaction.objectStore(storeName);
+        const records = stores[storeName] ?? [];
+        return insertRecords(store, records, strategy);
+      });
+      await Promise.all([...insertPromises, completion]);
+    } catch (error) {
+      // A decoder exception is not an IndexedDB request failure. Without an
+      // explicit abort, earlier queued writes can still commit.
+      try {
+        transaction.abort();
+      } catch (abortError) {
+        if (!(abortError instanceof DOMException) || abortError.name !== 'InvalidStateError') {
+          throw abortError;
+        }
+      }
+      // Do not report failure until the transaction finishes rolling back.
+      await completion.catch(() => undefined);
+      throw error;
+    }
   } finally {
     db.close();
   }

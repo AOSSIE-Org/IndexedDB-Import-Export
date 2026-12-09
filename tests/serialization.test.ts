@@ -280,3 +280,71 @@ describe('special number serialization', () => {
     expect(() => deserialize({ __type: 'number', value: '12' })).toThrow(TypeError);
   });
 });
+
+describe('undefined serialization', () => {
+  it('encodes undefined as a tagged value', () => {
+    expect(serialize(undefined)).toEqual({ __type: 'undefined', value: '' });
+    expect(deserialize({ __type: 'undefined', value: '' })).toBeUndefined();
+  });
+
+  it('survives a JSON round-trip inside a record', () => {
+    const sparse: unknown[] = [1];
+    sparse[2] = 3;
+    const record = {
+      note: undefined,
+      list: [1, undefined, 3],
+      sparse,
+      tags: new Set([undefined]),
+      lookup: new Map([['missing', undefined]]),
+    };
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(record)))) as typeof record;
+    expect(Object.keys(restored)).toContain('note');
+    expect(restored.note).toBeUndefined();
+    expect(restored.list).toStrictEqual([1, undefined, 3]);
+    expect(restored.sparse).toStrictEqual(sparse);
+    expect(Object.hasOwn(restored.sparse, 1)).toBe(false);
+    expect(Object.hasOwn(restored.list, 1)).toBe(true);
+    expect([...restored.tags]).toStrictEqual([undefined]);
+    expect(restored.lookup.has('missing')).toBe(true);
+    expect(restored.lookup.get('missing')).toBeUndefined();
+  });
+
+  it('keeps leading and trailing holes and a literal marker-shaped object', () => {
+    const marker = { __type: 'array_hole', value: '' };
+    const slots = new Array<unknown>(5);
+    slots[1] = undefined;
+    slots[2] = marker;
+    slots[3] = new Array<unknown>(2);
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(slots)))) as unknown[];
+
+    expect(restored[2]).toEqual(marker);
+    expect(restored).toHaveLength(5);
+    expect(Object.keys(restored)).toEqual(['1', '2', '3']);
+    expect(Object.keys(restored[3] as unknown[])).toEqual([]);
+    expect(restored[3]).toHaveLength(2);
+    const direct = deserialize(serialize(slots)) as unknown[];
+    expect(direct).toStrictEqual(restored);
+  });
+
+  it('rejects a malformed hole marker inside an array rather than dropping the index', () => {
+    expect(() => deserialize([{ __type: 'array_hole', value: 'invalid' }])).toThrow(TypeError);
+  });
+
+  it.each([
+    { value: 'x' },
+    { value: null },
+    { value: 0 },
+    { value: false },
+    { value: [] },
+    { value: {} },
+  ])('rejects malformed undefined payload $value', ({ value }) => {
+    expect(() => deserialize({ __type: 'undefined', value })).toThrow(TypeError);
+  });
+
+  it('preserves an application record shaped like a malformed undefined tag when escaped', () => {
+    const record = { __type: 'undefined', value: { previous: undefined } };
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(record)))) as typeof record;
+    expect(restored).toEqual(record);
+    expect(Object.keys(restored.value)).toEqual(['previous']);
+  });
+});

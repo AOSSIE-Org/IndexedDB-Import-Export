@@ -149,6 +149,54 @@ describe('exportDB → importDB round-trip', () => {
     expect(Object.is(value.offset, -0)).toBe(true);
   });
 
+  it('round-trip preserves undefined fields, array entries, and NaN', async () => {
+    const sourceDB = uniqueDBName('rt-undefined-src');
+    const targetDB = uniqueDBName('rt-undefined-tgt');
+
+    const slots = new Array<string | undefined>(4);
+    slots[0] = 'a';
+    slots[1] = undefined;
+    slots[3] = 'c';
+    const original = { id: 1, deletedAt: undefined, slots, ratio: NaN };
+
+    const db = await createTestDB(sourceDB, 1, [
+      { name: 'items', keyPath: 'id', records: [{ value: original }] },
+    ]);
+    db.close();
+
+    // Go through JSON text, as a real backup file would.
+    const backup = JSON.parse(JSON.stringify(await exportDB({ dbName: sourceDB })));
+    await importDB({ dbName: targetDB, backupData: backup, strategy: 'overwrite' });
+
+    const records = await readAllFromStore(targetDB, 'items');
+    const value = records[0]!.value as typeof original;
+    expect(Object.hasOwn(value, 'deletedAt')).toBe(true);
+    expect(Object.hasOwn(value.slots, 1)).toBe(true);
+    expect(Object.hasOwn(value.slots, 2)).toBe(false);
+    expect(value).toStrictEqual(original);
+    expect(value.ratio).toBeNaN();
+  });
+
+  it('rolls back earlier record updates when decoding a later record rejects', async () => {
+    const dbName = uniqueDBName('rt-invalid-tag-merge');
+    const original = { id: 1, name: 'before' };
+    const db = await createTestDB(dbName, 1, [
+      { name: 'items', keyPath: 'id', records: [{ value: original }] },
+    ]);
+    db.close();
+
+    const backup = await exportDB({ dbName });
+    backup.stores.items = [
+      { key: 1, value: { id: 1, name: 'after' } },
+      { key: 2, value: { id: 2, name: { __type: 'undefined', value: null } } },
+    ];
+    await expect(importDB({ dbName, backupData: backup, strategy: 'merge' })).rejects.toThrow(
+      TypeError,
+    );
+    const restored = await readAllFromStore(dbName, 'items');
+    expect(restored.map(({ value }) => value)).toStrictEqual([original]);
+  });
+
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
     const targetDB = uniqueDBName('rt-schema-tgt');
