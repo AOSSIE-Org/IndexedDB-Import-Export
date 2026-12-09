@@ -153,7 +153,11 @@ describe('exportDB → importDB round-trip', () => {
     const sourceDB = uniqueDBName('rt-undefined-src');
     const targetDB = uniqueDBName('rt-undefined-tgt');
 
-    const original = { id: 1, deletedAt: undefined, slots: ['a', undefined, 'c'], ratio: NaN };
+    const slots = new Array<string | undefined>(4);
+    slots[0] = 'a';
+    slots[1] = undefined;
+    slots[3] = 'c';
+    const original = { id: 1, deletedAt: undefined, slots, ratio: NaN };
 
     const db = await createTestDB(sourceDB, 1, [
       { name: 'items', keyPath: 'id', records: [{ value: original }] },
@@ -167,6 +171,8 @@ describe('exportDB → importDB round-trip', () => {
     const records = await readAllFromStore(targetDB, 'items');
     const value = records[0]!.value as typeof original;
     expect(Object.hasOwn(value, 'deletedAt')).toBe(true);
+    expect(Object.hasOwn(value.slots, 1)).toBe(true);
+    expect(Object.hasOwn(value.slots, 2)).toBe(false);
     expect(value).toStrictEqual(original);
     expect(value.ratio).toBeNaN();
   });

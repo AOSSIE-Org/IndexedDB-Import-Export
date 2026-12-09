@@ -147,7 +147,7 @@ function expectStringFields<K extends string>(
  * JSON-safe primitives (string, finite number, boolean, null) pass through unchanged.
  * Plain objects and arrays are recursively processed.
  *
- * Array holes are written as `undefined`, so a sparse array comes back dense.
+ * Array holes use an array-only tag so they remain absent after a JSON round-trip.
  *
  * Cyclic structures are not supported and overflow the stack; values that
  * appear more than once are copied, not shared, on restore.
@@ -219,10 +219,13 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
-  // Recursively process arrays. Array.from visits holes too (as undefined),
-  // where map would skip them and JSON.stringify would write them as null.
+  // JSON cannot distinguish absent indices from undefined entries on its own.
   if (Array.isArray(value)) {
-    return Array.from(value, (item) => serialize(item));
+    return Array.from({ length: value.length }, (_, index) =>
+      Object.prototype.hasOwnProperty.call(value, index)
+        ? serialize(value[index])
+        : ({ __type: SERIALIZATION_TAGS.ARRAY_HOLE, value: '' } satisfies TaggedValue),
+    );
   }
 
   // Recursively process plain objects
@@ -363,9 +366,20 @@ export function deserialize(value: unknown): unknown {
     }
   }
 
-  // Recursively process arrays
   if (Array.isArray(value)) {
-    return value.map((item) => deserialize(item));
+    const decoded = new Array<unknown>(value.length);
+    for (let index = 0; index < value.length; index++) {
+      if (!Object.prototype.hasOwnProperty.call(value, index)) continue;
+      const item: unknown = value[index];
+      if (isPlainObject(item) && item['__type'] === SERIALIZATION_TAGS.ARRAY_HOLE) {
+        if (item['value'] !== '') {
+          throw invalidPayload(SERIALIZATION_TAGS.ARRAY_HOLE, item['value']);
+        }
+        continue;
+      }
+      decoded[index] = deserialize(item);
+    }
+    return decoded;
   }
 
   // Recursively process plain objects

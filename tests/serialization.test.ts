@@ -301,11 +301,33 @@ describe('undefined serialization', () => {
     expect(Object.keys(restored)).toContain('note');
     expect(restored.note).toBeUndefined();
     expect(restored.list).toStrictEqual([1, undefined, 3]);
-    // A hole comes back as undefined, not as null.
-    expect(restored.sparse).toStrictEqual([1, undefined, 3]);
+    expect(restored.sparse).toStrictEqual(sparse);
+    expect(Object.hasOwn(restored.sparse, 1)).toBe(false);
+    expect(Object.hasOwn(restored.list, 1)).toBe(true);
     expect([...restored.tags]).toStrictEqual([undefined]);
     expect(restored.lookup.has('missing')).toBe(true);
     expect(restored.lookup.get('missing')).toBeUndefined();
+  });
+
+  it('keeps leading and trailing holes and a literal marker-shaped object', () => {
+    const marker = { __type: 'array_hole', value: '' };
+    const slots = new Array<unknown>(5);
+    slots[1] = undefined;
+    slots[2] = marker;
+    slots[3] = new Array<unknown>(2);
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(slots)))) as unknown[];
+
+    expect(restored[2]).toEqual(marker);
+    expect(restored).toHaveLength(5);
+    expect(Object.keys(restored)).toEqual(['1', '2', '3']);
+    expect(Object.keys(restored[3] as unknown[])).toEqual([]);
+    expect(restored[3]).toHaveLength(2);
+    const direct = deserialize(serialize(slots)) as unknown[];
+    expect(direct).toStrictEqual(restored);
+  });
+
+  it('rejects a malformed hole marker inside an array rather than dropping the index', () => {
+    expect(() => deserialize([{ __type: 'array_hole', value: 'invalid' }])).toThrow(TypeError);
   });
 
   it('throws on a malformed payload', () => {
