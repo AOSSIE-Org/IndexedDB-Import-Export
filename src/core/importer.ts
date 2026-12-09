@@ -1,5 +1,62 @@
 import type { ExportFormat, ImportOptions, ImportSummary, StoreSchema } from '../types/index.js';
-import { deserialize } from '../serialization/index.js';
+import { BACKUP_VERSION, deserialize, isPlainObject } from '../serialization/index.js';
+
+/**
+ * Validate the top-level backup envelope before any hook, selection, or
+ * database operation runs.
+ *
+ * Ensures `backupData`, `schema`, and `stores` are plain objects, `backupVersion`
+ * matches {@link BACKUP_VERSION}, and `databaseVersion` is a positive safe integer.
+ *
+ * @param backupData - Untrusted backup value passed to {@link importDB}.
+ */
+function validateBackupEnvelope(backupData: unknown): asserts backupData is ExportFormat {
+  if (!isPlainObject(backupData)) {
+    throw new TypeError('Invalid backup: expected backupData to be a plain object.');
+  }
+
+  if (backupData.backupVersion !== BACKUP_VERSION) {
+    throw new Error(
+      `Invalid backup: unsupported backupVersion ${String(backupData.backupVersion)} (supported: ${BACKUP_VERSION}).`,
+    );
+  }
+
+  if (
+    typeof backupData.databaseVersion !== 'number' ||
+    !Number.isSafeInteger(backupData.databaseVersion) ||
+    backupData.databaseVersion <= 0
+  ) {
+    throw new Error(
+      `Invalid backup database version: expected a positive safe integer, received ${String(backupData.databaseVersion)}.`,
+    );
+  }
+
+  if (!isPlainObject(backupData.schema)) {
+    throw new TypeError('Invalid backup: expected "schema" to be a plain object.');
+  }
+
+  if (!isPlainObject(backupData.stores)) {
+    throw new TypeError('Invalid backup: expected "stores" to be a plain object.');
+  }
+}
+
+/**
+ * Warn if any store present in `stores` is missing from `schema`, since those
+ * records will not have a store created for them during import.
+ *
+ * @param schema - The backup schema (after any store selection).
+ * @param stores - The backup store records (after any store selection).
+ */
+function warnOrphanedStores(schema: ExportFormat['schema'], stores: ExportFormat['stores']): void {
+  const orphanNames = Object.keys(stores).filter(
+    (name) => !Object.prototype.hasOwnProperty.call(schema, name),
+  );
+  if (orphanNames.length > 0) {
+    console.warn(
+      `[idb-backup] Backup contains stores missing from schema (${orphanNames.join(', ')}); their records will be skipped.`,
+    );
+  }
+}
 
 /**
  * Build a stable {@link ImportSummary} from a backup envelope and the schema and
@@ -430,6 +487,9 @@ function insertRecords(
  *   without writing or deleting any data.
  * @returns A promise that resolves when the import is complete, or resolves early without changes
  *   if `onBeforeImport` returns `false`.
+ * @throws {TypeError | Error} If `backupData` is not a valid backup envelope (not a plain object,
+ *   unsupported `backupVersion`, invalid `databaseVersion`, or non-object `schema`/`stores`).
+ *   Validation runs before `onBeforeImport` and before `"overwrite"` deletes the existing database.
  *
  * @example
  * ```typescript
@@ -461,11 +521,7 @@ function insertRecords(
 export async function importDB(options: ImportOptions): Promise<void> {
   const { dbName, backupData, strategy, storeNames, onBeforeImport } = options;
 
-  if (!Number.isSafeInteger(backupData.databaseVersion) || backupData.databaseVersion <= 0) {
-    throw new Error(
-      `Invalid backup database version: expected a positive safe integer, received ${String(backupData.databaseVersion)}.`,
-    );
-  }
+  validateBackupEnvelope(backupData);
 
   // A selection scopes the whole import. Narrowing the schema as well as the records
   // is what keeps a partial restore from quietly recreating the stores the caller
@@ -474,6 +530,8 @@ export async function importDB(options: ImportOptions): Promise<void> {
   const selected = storeNames ? new Set(storeNames) : null;
   const schema = selectStores(backupData.schema, selected);
   const stores = selectStores(backupData.stores, selected);
+
+  warnOrphanedStores(schema, stores);
 
   // Give the caller a chance to inspect and reject the backup before any
   // destructive work. This runs before openDatabaseForImport, which deletes the
