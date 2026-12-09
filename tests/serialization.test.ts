@@ -330,7 +330,21 @@ describe('undefined serialization', () => {
     expect(() => deserialize([{ __type: 'array_hole', value: 'invalid' }])).toThrow(TypeError);
   });
 
-  it('throws on a malformed payload', () => {
-    expect(() => deserialize({ __type: 'undefined', value: 'x' })).toThrow(TypeError);
+  it.each([
+    { value: 'x' },
+    { value: null },
+    { value: 0 },
+    { value: false },
+    { value: [] },
+    { value: {} },
+  ])('rejects malformed undefined payload $value', ({ value }) => {
+    expect(() => deserialize({ __type: 'undefined', value })).toThrow(TypeError);
+  });
+
+  it('preserves an application record shaped like a malformed undefined tag when escaped', () => {
+    const record = { __type: 'undefined', value: { previous: undefined } };
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(record)))) as typeof record;
+    expect(restored).toEqual(record);
+    expect(Object.keys(restored.value)).toEqual(['previous']);
   });
 });

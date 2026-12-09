@@ -93,16 +93,18 @@ const TYPED_ARRAY_CONSTRUCTORS: Readonly<Record<string, ArrayBufferViewConstruct
  *
  * String payloads are always treated as tags (the original format, and the
  * forward-compatibility path for unknown tags). Non-string payloads are only
- * treated as tags for the structured tags this version knows about, so user
- * records shaped like `{ __type, value: {...} }` are still recursed into and
- * their nested tagged values decoded.
+ * treated as tags for known structured tags and the reserved undefined
+ * marker, whose payload must be validated. Unknown tags with non-string
+ * payloads are still recursed into as user records.
  */
 function isTaggedValue(value: unknown): value is TaggedValue {
   return (
     isPlainObject(value) &&
     typeof value['__type'] === 'string' &&
     'value' in value &&
-    (typeof value['value'] === 'string' || STRUCTURED_TAGS.has(value['__type']))
+    (typeof value['value'] === 'string' ||
+      value['__type'] === SERIALIZATION_TAGS.UNDEFINED ||
+      STRUCTURED_TAGS.has(value['__type']))
   );
 }
 
