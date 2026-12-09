@@ -151,8 +151,9 @@ The library produces a self-describing JSON structure:
 | `Blob` | `"blob"` | `{ "type": "<mime>", "data": "<base64>" }` |
 | `File` | `"file"` | `{ "type": "<mime>", "name": "<name>", "lastModified": <ms>, "data": "<base64>" }` |
 | Plain object with its own `__type` key | `"object"` | The object's serialized fields (escapes records that would look like a tag) |
+| `NaN`, `Infinity`, `-Infinity`, `-0` | `"number"` | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"` |
 
-All other JSON-safe values (strings, numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
+All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
 
 `Blob` and `File` bytes are read asynchronously, so `exportDB()` uses `serializeAsync()`
 internally. The synchronous `serialize()` throws a clear error for these values instead of
