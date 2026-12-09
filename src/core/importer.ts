@@ -41,6 +41,24 @@ function validateBackupEnvelope(backupData: unknown): asserts backupData is Expo
 }
 
 /**
+ * Warn if any store present in `stores` is missing from `schema`, since those
+ * records will not have a store created for them during import.
+ *
+ * @param schema - The backup schema (after any store selection).
+ * @param stores - The backup store records (after any store selection).
+ */
+function warnOrphanedStores(schema: ExportFormat['schema'], stores: ExportFormat['stores']): void {
+  const orphanNames = Object.keys(stores).filter(
+    (name) => !Object.prototype.hasOwnProperty.call(schema, name),
+  );
+  if (orphanNames.length > 0) {
+    console.warn(
+      `[idb-backup] Backup contains stores missing from schema (${orphanNames.join(', ')}); their records will be skipped.`,
+    );
+  }
+}
+
+/**
  * Build a stable {@link ImportSummary} from a backup envelope and the schema and
  * store subset that will actually be imported.
  *
@@ -512,6 +530,8 @@ export async function importDB(options: ImportOptions): Promise<void> {
   const selected = storeNames ? new Set(storeNames) : null;
   const schema = selectStores(backupData.schema, selected);
   const stores = selectStores(backupData.stores, selected);
+
+  warnOrphanedStores(schema, stores);
 
   // Give the caller a chance to inspect and reject the backup before any
   // destructive work. This runs before openDatabaseForImport, which deletes the

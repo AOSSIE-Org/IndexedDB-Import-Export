@@ -1428,4 +1428,47 @@ describe('importDB envelope validation', () => {
       strategy: 'overwrite',
     });
   });
+
+  it('warns before overwrite when stores contains a store name missing from schema', async () => {
+    const dbName = uniqueDBName('val-orphan-store-warn');
+    await seedThreeRecords(dbName);
+
+    const backup = buildBackup({
+      schema: {
+        items: { keyPath: 'id', autoIncrement: false, indexes: [] },
+      },
+      stores: {
+        items: [{ key: 10, value: { id: 10, name: 'Imported' } }],
+        orphan: [{ key: 1, value: { id: 1, name: 'Dropped' } }],
+      },
+    });
+
+    const callOrder: string[] = [];
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {
+      callOrder.push('warn');
+    });
+    const onBeforeImport = vi.fn(() => {
+      callOrder.push('onBeforeImport');
+      return true;
+    });
+
+    try {
+      await importDB({
+        dbName,
+        backupData: backup,
+        strategy: 'overwrite',
+        onBeforeImport,
+      });
+
+      expect(warn).toHaveBeenCalledOnce();
+      expect(warn.mock.calls[0]?.[0]).toContain('orphan');
+      expect(callOrder).toEqual(['warn', 'onBeforeImport']);
+
+      const records = await readAllFromStore(dbName, 'items');
+      expect(records).toHaveLength(1);
+      expect(records[0]!.value).toEqual({ id: 10, name: 'Imported' });
+    } finally {
+      warn.mockRestore();
+    }
+  });
 });

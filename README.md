@@ -274,7 +274,8 @@ await importDB({
 > **Validation:** Before running `onBeforeImport` or modifying/deleting the target database,
 > `importDB` validates that `backupData` is a plain object, `backupVersion` matches the supported
 > format version (`1`), `databaseVersion` is a positive safe integer, and `schema` and `stores` are
-> plain objects. Invalid backups are rejected immediately without touching the existing database.
+> plain objects. Invalid backups are rejected immediately without touching the existing database. If
+> `stores` contains store names missing from `schema`, a warning is logged before import proceeds.
 
 ### Download as JSON File
 
