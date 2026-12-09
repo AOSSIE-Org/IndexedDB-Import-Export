@@ -251,3 +251,127 @@ describe('RegExp serialization', () => {
     expect(() => deserialize({ __type: 'regex', value: { source: 'a' } })).toThrow(TypeError);
   });
 });
+
+describe('Error and DOMException serialization', () => {
+  const roundTrip = (value: unknown) => deserialize(JSON.parse(JSON.stringify(serialize(value))));
+
+  it.each([
+    ['Error', Error],
+    ['EvalError', EvalError],
+    ['RangeError', RangeError],
+    ['ReferenceError', ReferenceError],
+    ['SyntaxError', SyntaxError],
+    ['TypeError', TypeError],
+    ['URIError', URIError],
+  ] as const)('round-trips %s preserving prototype, name, message, and stack', (name, Ctor) => {
+    const original = new Ctor(`boom: ${name}`);
+    const restored = roundTrip(original) as Error;
+    expect(restored).toBeInstanceOf(Ctor);
+    expect(restored.name).toBe(name);
+    expect(restored.message).toBe(`boom: ${name}`);
+    expect(restored.stack).toBe(original.stack);
+  });
+
+  it('round-trips recursive Error.cause chains with nested tagged values', () => {
+    const inner = new RangeError('port out of range');
+    const outer = new TypeError('connection failed');
+    Object.defineProperty(outer, 'cause', {
+      value: { reason: inner, at: new Date('2026-01-01T00:00:00Z'), retries: 3n },
+      writable: true,
+      enumerable: false,
+      configurable: true,
+    });
+
+    const restored = roundTrip(outer) as Error & {
+      cause?: { reason: RangeError; at: Date; retries: bigint };
+    };
+    expect(restored).toBeInstanceOf(TypeError);
+    expect(restored.message).toBe('connection failed');
+    expect(Object.prototype.propertyIsEnumerable.call(restored, 'cause')).toBe(false);
+    expect(restored.cause?.reason).toBeInstanceOf(RangeError);
+    expect(restored.cause?.reason.message).toBe('port out of range');
+    expect(restored.cause?.at).toEqual(new Date('2026-01-01T00:00:00Z'));
+    expect(restored.cause?.retries).toBe(3n);
+  });
+
+  it('round-trips AggregateError preserving nested errors array', () => {
+    const candidate = (globalThis as Record<string, unknown>)['AggregateError'];
+    if (typeof candidate !== 'function') {
+      return;
+    }
+    const AggregateErrorCtor = candidate as new (
+      errors: Iterable<unknown>,
+      message?: string,
+    ) => Error & { errors: unknown[] };
+
+    const original = new AggregateErrorCtor(
+      [new TypeError('first'), new SyntaxError('second'), 42n],
+      'multiple failures',
+    );
+    const restored = roundTrip(original) as Error & { errors: unknown[] };
+    expect(restored).toBeInstanceOf(AggregateErrorCtor);
+    expect(restored.name).toBe('AggregateError');
+    expect(restored.message).toBe('multiple failures');
+    expect(restored.errors).toHaveLength(3);
+    expect(restored.errors[0]).toBeInstanceOf(TypeError);
+    expect((restored.errors[0] as TypeError).message).toBe('first');
+    expect(restored.errors[1]).toBeInstanceOf(SyntaxError);
+    expect((restored.errors[1] as SyntaxError).message).toBe('second');
+    expect(restored.errors[2]).toBe(42n);
+  });
+
+  it('round-trips DOMException preserving name and message', () => {
+    const original = new DOMException('operation aborted', 'AbortError');
+    const restored = roundTrip(original) as DOMException;
+    expect(restored).toBeInstanceOf(DOMException);
+    expect(restored.name).toBe('AbortError');
+    expect(restored.message).toBe('operation aborted');
+  });
+
+  it('preserves base Error prototype and custom name for custom Error subclasses', () => {
+    class QuotaRangeError extends RangeError {
+      constructor(message: string) {
+        super(message);
+        this.name = 'QuotaRangeError';
+      }
+    }
+
+    const original = new QuotaRangeError('quota exceeded');
+    const restored = roundTrip(original) as Error;
+    expect(restored).toBeInstanceOf(RangeError);
+    expect(restored.name).toBe('QuotaRangeError');
+    expect(restored.message).toBe('quota exceeded');
+  });
+
+  it('never constructs a non-allowlisted global named in an error tag', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const restored = deserialize({
+      __type: 'error',
+      value: { type: 'Function', name: 'EvilError', message: 'do not execute' },
+    }) as Error;
+    expect(restored).toBeInstanceOf(Error);
+    expect(restored.name).toBe('EvilError');
+    expect(restored.message).toBe('do not execute');
+    expect(warn).toHaveBeenCalledOnce();
+    warn.mockRestore();
+  });
+
+  it('throws TypeError on malformed error payloads', () => {
+    expect(() => deserialize({ __type: 'error', value: 'not-an-object' })).toThrow(TypeError);
+    expect(() => deserialize({ __type: 'error', value: { type: 'Error', name: 'Error' } })).toThrow(
+      TypeError,
+    );
+    expect(() =>
+      deserialize({
+        __type: 'error',
+        value: { type: 'Error', name: 'Error', message: 'x', stack: 123 },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      deserialize({
+        __type: 'error',
+        value: { type: 'AggregateError', name: 'AggregateError', message: 'x', errors: 'bad' },
+      }),
+    ).toThrow(TypeError);
+  });
+});

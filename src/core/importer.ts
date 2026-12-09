@@ -308,19 +308,28 @@ function insertRecords(
       return;
     }
 
-    for (const serializedRecord of records) {
-      const value = deserialize(serializedRecord.value);
-      const key = deserialize(serializedRecord.key);
+    for (const record of records) {
+      const { key, value } = record;
 
       // For stores with out-of-line keys (keyPath is null), pass the key explicitly.
       // For inline-key stores, IDB extracts the key from the value automatically.
       const hasInlineKey = store.keyPath !== null;
       let request: IDBRequest;
 
-      if (strategy === 'merge') {
-        request = hasInlineKey ? store.put(value) : store.put(value, key as IDBValidKey);
-      } else {
-        request = hasInlineKey ? store.add(value) : store.add(value, key as IDBValidKey);
+      try {
+        if (strategy === 'merge') {
+          request = hasInlineKey ? store.put(value) : store.put(value, key as IDBValidKey);
+        } else {
+          request = hasInlineKey ? store.add(value) : store.add(value, key as IDBValidKey);
+        }
+      } catch (error) {
+        try {
+          store.transaction.abort();
+        } catch {
+          // Ignore if transaction is already inactive
+        }
+        reject(error instanceof Error ? error : new Error(String(error)));
+        return;
       }
 
       request.onsuccess = () => {
@@ -418,6 +427,17 @@ export async function importDB(options: ImportOptions): Promise<void> {
     }
   }
 
+  // Decode and validate all selected backup records before deleting or mutating the database,
+  // so a malformed payload cannot destroy existing data or leave partial writes committed.
+  const decodedStores: Record<string, Array<{ key: unknown; value: unknown }>> =
+    Object.create(null);
+  for (const [storeName, records] of Object.entries(stores)) {
+    decodedStores[storeName] = (records ?? []).map((serializedRecord) => ({
+      key: deserialize(serializedRecord.key),
+      value: deserialize(serializedRecord.value),
+    }));
+  }
+
   const db = await openDatabaseForImport(dbName, backupData.databaseVersion, schema, strategy);
 
   try {
@@ -425,7 +445,7 @@ export async function importDB(options: ImportOptions): Promise<void> {
     const dbStoreNames = Array.from(db.objectStoreNames);
 
     // Only insert into stores that exist in both the (selected) backup and the database
-    const targetStores = Object.keys(stores).filter((name) => dbStoreNames.includes(name));
+    const targetStores = Object.keys(decodedStores).filter((name) => dbStoreNames.includes(name));
 
     if (targetStores.length === 0) {
       return;
@@ -436,7 +456,7 @@ export async function importDB(options: ImportOptions): Promise<void> {
 
     const insertPromises = targetStores.map((storeName) => {
       const store = transaction.objectStore(storeName);
-      const records = stores[storeName] ?? [];
+      const records = decodedStores[storeName] ?? [];
       return insertRecords(store, records, strategy);
     });
 

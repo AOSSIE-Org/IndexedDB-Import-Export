@@ -63,10 +63,58 @@ const STRUCTURED_TAGS: ReadonlySet<string> = new Set([
   SERIALIZATION_TAGS.MAP,
   SERIALIZATION_TAGS.REG_EXP,
   SERIALIZATION_TAGS.TYPED_ARRAY,
+  SERIALIZATION_TAGS.ERROR,
   SERIALIZATION_TAGS.OBJECT,
 ]);
 
 type ArrayBufferViewConstructor = new (buffer: ArrayBuffer) => ArrayBufferView;
+type StandardErrorConstructor = new (message?: string) => Error;
+type AggregateErrorConstructor = new (
+  errors: Iterable<unknown>,
+  message?: string,
+) => Error & { errors: unknown[] };
+
+const AggregateErrorCtor: AggregateErrorConstructor | undefined = (() => {
+  const candidate = (globalThis as Record<string, unknown>)['AggregateError'];
+  return typeof candidate === 'function' ? (candidate as AggregateErrorConstructor) : undefined;
+})();
+
+/**
+ * Allowlist of built-in Error constructors that may be rebuilt from a backup.
+ * The `type` name in a backup file is untrusted input, so it is never used
+ * to look up arbitrary globals.
+ */
+const ERROR_CONSTRUCTORS: Readonly<Record<string, StandardErrorConstructor>> = Object.assign(
+  Object.create(null) as Record<string, StandardErrorConstructor>,
+  {
+    Error,
+    EvalError,
+    RangeError,
+    ReferenceError,
+    SyntaxError,
+    TypeError,
+    URIError,
+  },
+);
+
+const ERROR_TYPE_HIERARCHY: ReadonlyArray<readonly [string, StandardErrorConstructor]> = [
+  ['EvalError', EvalError],
+  ['RangeError', RangeError],
+  ['ReferenceError', ReferenceError],
+  ['SyntaxError', SyntaxError],
+  ['TypeError', TypeError],
+  ['URIError', URIError],
+  ['Error', Error],
+];
+
+function resolveStandardErrorType(error: Error): string {
+  for (const [typeName, Ctor] of ERROR_TYPE_HIERARCHY) {
+    if (error instanceof Ctor) {
+      return typeName;
+    }
+  }
+  return 'Error';
+}
 
 /**
  * Allowlist of view constructors that may be rebuilt from a backup. The `type`
@@ -140,6 +188,7 @@ function expectStringFields<K extends string>(
  * - `Set` → `{ __type: "set", value: [...values] }`
  * - `Map` → `{ __type: "map", value: [[key, value], ...] }`
  * - `RegExp` → `{ __type: "regex", value: { source, flags } }`
+ * - `Error` / `AggregateError` / `DOMException` → `{ __type: "error", value: { type, name, message, stack?, cause?, errors? } }`
  * - plain object with its own `__type` key → `{ __type: "object", value: { ...fields } }`
  *
  * JSON-safe primitives (string, number, boolean, null) pass through unchanged.
@@ -198,6 +247,49 @@ export function serialize(value: unknown): unknown {
     return {
       __type: SERIALIZATION_TAGS.REG_EXP,
       value: { source: value.source, flags: value.flags },
+    } satisfies TaggedValue;
+  }
+
+  // Check DOMException before Error because DOMException inherits from Error in modern runtimes
+  if (typeof DOMException !== 'undefined' && value instanceof DOMException) {
+    const payload: Record<string, unknown> = {
+      type: 'DOMException',
+      name: value.name,
+      message: value.message,
+    };
+    if (typeof value.stack === 'string') {
+      payload['stack'] = value.stack;
+    }
+    if (Object.prototype.hasOwnProperty.call(value, 'cause')) {
+      payload['cause'] = serialize((value as DOMException & { cause?: unknown }).cause);
+    }
+    return {
+      __type: SERIALIZATION_TAGS.ERROR,
+      value: payload,
+    } satisfies TaggedValue;
+  }
+
+  if (value instanceof Error) {
+    const isAggregate = AggregateErrorCtor !== undefined && value instanceof AggregateErrorCtor;
+    const type = isAggregate ? 'AggregateError' : resolveStandardErrorType(value);
+    const payload: Record<string, unknown> = {
+      type,
+      name: value.name,
+      message: value.message,
+    };
+    if (typeof value.stack === 'string') {
+      payload['stack'] = value.stack;
+    }
+    if (Object.prototype.hasOwnProperty.call(value, 'cause')) {
+      payload['cause'] = serialize((value as Error & { cause?: unknown }).cause);
+    }
+    if (isAggregate) {
+      const agg = value as Error & { errors: Iterable<unknown> };
+      payload['errors'] = serialize(Array.from(agg.errors));
+    }
+    return {
+      __type: SERIALIZATION_TAGS.ERROR,
+      value: payload,
     } satisfies TaggedValue;
   }
 
@@ -306,6 +398,86 @@ export function deserialize(value: unknown): unknown {
           'flags',
         ] as const);
         return new RegExp(source, flags);
+      }
+
+      case SERIALIZATION_TAGS.ERROR: {
+        if (!isPlainObject(value.value)) {
+          throw invalidPayload(tag, value.value);
+        }
+        const raw = value.value;
+        const { type, name, message } = expectStringFields(tag, raw, [
+          'type',
+          'name',
+          'message',
+        ] as const);
+        if ('stack' in raw && raw['stack'] !== undefined && typeof raw['stack'] !== 'string') {
+          throw invalidPayload(tag, value.value);
+        }
+
+        let restored: Error | DOMException;
+        if (type === 'DOMException') {
+          if (typeof DOMException !== 'undefined') {
+            restored = new DOMException(message, name);
+          } else {
+            console.warn(
+              '[idb-backup] DOMException is unavailable in this environment — returning an Error.',
+            );
+            restored = new Error(message);
+          }
+        } else if (type === 'AggregateError') {
+          const errors = deserialize(raw['errors']);
+          if (!Array.isArray(errors)) {
+            throw invalidPayload(tag, value.value);
+          }
+          if (AggregateErrorCtor) {
+            restored = new AggregateErrorCtor(errors, message);
+          } else {
+            console.warn(
+              '[idb-backup] AggregateError is unavailable in this environment — returning an Error.',
+            );
+            restored = new Error(message);
+            Object.defineProperty(restored, 'errors', {
+              value: errors,
+              writable: true,
+              enumerable: false,
+              configurable: true,
+            });
+          }
+        } else {
+          const Ctor = ERROR_CONSTRUCTORS[type];
+          if (!Ctor) {
+            console.warn(`[idb-backup] Unknown error type "${type}" — returning an Error.`);
+            restored = new Error(message);
+          } else {
+            restored = new Ctor(message);
+          }
+        }
+
+        if (restored.name !== name) {
+          Object.defineProperty(restored, 'name', {
+            value: name,
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (typeof raw['stack'] === 'string') {
+          Object.defineProperty(restored, 'stack', {
+            value: raw['stack'],
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        if (Object.prototype.hasOwnProperty.call(raw, 'cause')) {
+          Object.defineProperty(restored, 'cause', {
+            value: deserialize(raw['cause']),
+            writable: true,
+            enumerable: false,
+            configurable: true,
+          });
+        }
+        return restored;
       }
 
       case SERIALIZATION_TAGS.OBJECT:
