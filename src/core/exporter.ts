@@ -1,5 +1,5 @@
 import type { ExportFormat, ExportOptions, IndexSchema, StoreSchema } from '../types/index.js';
-import { serialize, BACKUP_VERSION } from '../serialization/index.js';
+import { serializeAsync, BACKUP_VERSION } from '../serialization/index.js';
 
 /**
  * Extract the schema for a single object store, including all its indexes.
@@ -30,10 +30,47 @@ function extractStoreSchema(store: IDBObjectStore): StoreSchema {
 }
 
 /**
+ * Maximum number of records serialized concurrently within a single store.
+ *
+ * Serialization can read Blob and File bytes asynchronously. Bounding the
+ * number of records in flight keeps an attachment-heavy store from holding
+ * every blob buffer in memory at once.
+ */
+const SERIALIZE_CONCURRENCY = 32;
+
+/**
+ * Serialize records in bounded batches while preserving cursor order.
+ *
+ * @param records - Records collected from the object store cursor.
+ * @returns A promise that resolves to serialized records in the original order.
+ */
+async function serializeRecords(
+  records: Array<{ key: unknown; value: unknown }>,
+): Promise<Array<{ key: unknown; value: unknown }>> {
+  const serialized: Array<{ key: unknown; value: unknown }> = [];
+
+  for (let i = 0; i < records.length; i += SERIALIZE_CONCURRENCY) {
+    const batch = records.slice(i, i + SERIALIZE_CONCURRENCY);
+    serialized.push(
+      ...(await Promise.all(
+        batch.map(async (record) => ({
+          key: await serializeAsync(record.key),
+          value: await serializeAsync(record.value),
+        })),
+      )),
+    );
+  }
+
+  return serialized;
+}
+
+/**
  * Read all records from an object store using a cursor.
  *
- * Each record is serialized using type-tagged serialization to ensure
- * non-JSON-safe types (Uint8Array, bigint, Date) are preserved.
+ * Records are collected first, then serialized in bounded batches with
+ * type-tagged serialization so non-JSON-safe types (Uint8Array, bigint, Date,
+ * Blob, File) are preserved. Blob and File bytes are read asynchronously,
+ * which is why serialization happens after the cursor has finished.
  *
  * @param store - The IDBObjectStore to read records from.
  * @returns A promise that resolves to an array of serialized records.
@@ -46,14 +83,12 @@ function readAllRecords(store: IDBObjectStore): Promise<Array<{ key: unknown; va
     request.onsuccess = () => {
       const cursor = request.result;
       if (cursor) {
-        records.push({
-          key: serialize(cursor.primaryKey),
-          value: serialize(cursor.value),
-        });
+        records.push({ key: cursor.primaryKey, value: cursor.value });
         cursor.continue();
-      } else {
-        resolve(records);
+        return;
       }
+
+      void serializeRecords(records).then(resolve, reject);
     };
 
     request.onerror = () => {
