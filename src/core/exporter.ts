@@ -88,14 +88,19 @@ function readSnapshot(
     };
 
     transaction.onabort = () => {
-      const stores: Record<string, Array<{ key: unknown; value: unknown }>> = {};
-      for (const storeName of storeNames) {
-        stores[storeName] = (keys[storeName] ?? []).map((key, i) => ({
-          key: serialize(key),
-          value: serialize(values[storeName]?.[i]),
-        }));
+      // An exception thrown here would escape the callback and leave the promise pending.
+      try {
+        const stores: Record<string, Array<{ key: unknown; value: unknown }>> = {};
+        for (const storeName of storeNames) {
+          stores[storeName] = (keys[storeName] ?? []).map((key, i) => ({
+            key: serialize(key),
+            value: serialize(values[storeName]?.[i]),
+          }));
+        }
+        resolve({ schema, stores, keyGenerators });
+      } catch (error) {
+        reject(error instanceof Error ? error : new Error(String(error)));
       }
-      resolve({ schema, stores, keyGenerators });
     };
 
     for (const storeName of storeNames) {
