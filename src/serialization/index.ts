@@ -191,8 +191,11 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
-  if (value instanceof Date) {
-    return { __type: SERIALIZATION_TAGS.DATE, value: value.toISOString() } satisfies TaggedValue;
+  if (Object.prototype.toString.call(value) === '[object Date]') {
+    return {
+      __type: SERIALIZATION_TAGS.DATE,
+      value: Date.prototype.toISOString.call(value),
+    } satisfies TaggedValue;
   }
 
   if (value instanceof Set) {
