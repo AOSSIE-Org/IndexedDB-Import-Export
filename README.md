@@ -150,8 +150,10 @@ The library produces a self-describing JSON structure:
 | `RegExp` | `"regex"` | `{ "source": "...", "flags": "..." }` |
 | Plain object with its own `__type` key | `"object"` | The object's serialized fields (escapes records that would look like a tag) |
 | `NaN`, `Infinity`, `-Infinity`, `-0` | `"number"` | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"` |
+| Cyclic or shared `Array`, plain object, `Set`, `Map` (definition) | `"def"` | `{ "id": <n>, "target": <serialized container> }` |
+| Cyclic or shared `Array`, plain object, `Set`, `Map` (reference) | `"ref"` | Integer `<n>` referencing a prior `"def"` |
 
-All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
+All other JSON-safe values (strings, finite numbers, booleans, nulls, and non-cyclic/non-shared plain objects and arrays) pass through unchanged.
 
 ---
 

@@ -3,7 +3,10 @@ import type { TaggedValue } from '../types/index.js';
 
 /**
  * The current backup format version.
- * Increment this when the serialization format changes.
+ * Increment this when the serialization format changes in a backwards-incompatible way.
+ *
+ * Reference definitions (`"def"`) and back-references (`"ref"`) are additive `__type`
+ * tags within v1 so existing v1 backups remain readable without migration.
  */
 export const BACKUP_VERSION = 1;
 
@@ -64,6 +67,8 @@ const STRUCTURED_TAGS: ReadonlySet<string> = new Set([
   SERIALIZATION_TAGS.REG_EXP,
   SERIALIZATION_TAGS.TYPED_ARRAY,
   SERIALIZATION_TAGS.OBJECT,
+  SERIALIZATION_TAGS.DEF,
+  SERIALIZATION_TAGS.REF,
 ]);
 
 type ArrayBufferViewConstructor = new (buffer: ArrayBuffer) => ArrayBufferView;
@@ -128,6 +133,71 @@ function expectStringFields<K extends string>(
   return value as Record<K, string>;
 }
 
+function expectReferenceId(tag: string, value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) {
+    throw invalidPayload(tag, value);
+  }
+  return value;
+}
+
+function isTrackableContainer(value: unknown): value is object {
+  return (
+    Array.isArray(value) || value instanceof Set || value instanceof Map || isPlainObject(value)
+  );
+}
+
+/**
+ * Collect all trackable containers (`Array`, plain object, `Set`, `Map`) that
+ * appear more than once or participate in a cycle within `root`.
+ *
+ * Uses an explicit stack so cyclic graphs terminate without overflowing the
+ * call stack; containers visited only once require no identity wrapper.
+ */
+function findReferencedContainers(root: unknown): Set<object> {
+  const visited = new Set<object>();
+  const referenced = new Set<object>();
+  const stack: unknown[] = [root];
+
+  while (stack.length > 0) {
+    const current = stack.pop();
+    if (!isTrackableContainer(current)) {
+      continue;
+    }
+    if (visited.has(current)) {
+      referenced.add(current);
+      continue;
+    }
+    visited.add(current);
+
+    if (Array.isArray(current)) {
+      for (let i = current.length - 1; i >= 0; i--) {
+        stack.push(current[i]);
+      }
+    } else if (current instanceof Set) {
+      for (const item of current) {
+        stack.push(item);
+      }
+    } else if (current instanceof Map) {
+      for (const [key, entryValue] of current) {
+        stack.push(key);
+        stack.push(entryValue);
+      }
+    } else if (isPlainObject(current)) {
+      for (const key of Object.keys(current)) {
+        stack.push(current[key]);
+      }
+    }
+  }
+
+  return referenced;
+}
+
+interface SerializeContext {
+  referenced: ReadonlySet<object>;
+  encodedIds: Map<object, number>;
+  nextId: number;
+}
+
 /**
  * Recursively serialize a value, converting non-JSON-safe types to tagged representations.
  *
@@ -142,17 +212,58 @@ function expectStringFields<K extends string>(
  * - `RegExp` → `{ __type: "regex", value: { source, flags } }`
  * - plain object with its own `__type` key → `{ __type: "object", value: { ...fields } }`
  * - `NaN`, `Infinity`, `-Infinity` and `-0` → `{ __type: "number", value: "NaN" }` etc.
+ * - cyclic or shared `Array`, plain object, `Set`, and `Map` → `{ __type: "def", value: { id, target } }`
+ *   and `{ __type: "ref", value: id }`
  *
  * JSON-safe primitives (string, finite number, boolean, null) pass through unchanged.
- * Plain objects and arrays are recursively processed.
- *
- * Cyclic structures are not supported and overflow the stack; values that
- * appear more than once are copied, not shared, on restore.
+ * Plain objects and arrays are recursively processed; unique (non-cyclic,
+ * non-shared) containers emit no reference wrapper so existing backups stay compact.
  *
  * @param value - The value to serialize.
  * @returns The serialized value, safe for `JSON.stringify`.
  */
 export function serialize(value: unknown): unknown {
+  const ctx: SerializeContext = {
+    referenced: findReferencedContainers(value),
+    encodedIds: new Map(),
+    nextId: 0,
+  };
+  return serializeWithContext(value, ctx);
+}
+
+function serializeContainer(value: object, ctx: SerializeContext): unknown {
+  if (value instanceof Set) {
+    return {
+      __type: SERIALIZATION_TAGS.SET,
+      value: Array.from(value, (item) => serializeWithContext(item, ctx)),
+    } satisfies TaggedValue;
+  }
+
+  if (value instanceof Map) {
+    return {
+      __type: SERIALIZATION_TAGS.MAP,
+      value: Array.from(value, ([key, entryValue]) => [
+        serializeWithContext(key, ctx),
+        serializeWithContext(entryValue, ctx),
+      ]),
+    } satisfies TaggedValue;
+  }
+
+  if (Array.isArray(value)) {
+    return value.map((item) => serializeWithContext(item, ctx));
+  }
+
+  const record = value as Record<string, unknown>;
+  const fields = mapFields(record, (field) => serializeWithContext(field, ctx));
+  // A user record with its own `__type` key could be mistaken for a tag on
+  // import, so wrap it in an escape envelope that is decoded field by field.
+  if (Object.prototype.hasOwnProperty.call(record, '__type')) {
+    return { __type: SERIALIZATION_TAGS.OBJECT, value: fields } satisfies TaggedValue;
+  }
+  return fields;
+}
+
+function serializeWithContext(value: unknown, ctx: SerializeContext): unknown {
   // Uint8Array → tagged base64
   if (value instanceof Uint8Array) {
     return {
@@ -195,14 +306,6 @@ export function serialize(value: unknown): unknown {
     return { __type: SERIALIZATION_TAGS.DATE, value: value.toISOString() } satisfies TaggedValue;
   }
 
-  if (value instanceof Set) {
-    return { __type: SERIALIZATION_TAGS.SET, value: serialize([...value]) } satisfies TaggedValue;
-  }
-
-  if (value instanceof Map) {
-    return { __type: SERIALIZATION_TAGS.MAP, value: serialize([...value]) } satisfies TaggedValue;
-  }
-
   if (value instanceof RegExp) {
     return {
       __type: SERIALIZATION_TAGS.REG_EXP,
@@ -210,20 +313,22 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
-  // Recursively process arrays
-  if (Array.isArray(value)) {
-    return value.map((item) => serialize(item));
-  }
-
-  // Recursively process plain objects
-  if (isPlainObject(value)) {
-    const fields = mapFields(value, serialize);
-    // A user record with its own `__type` key could be mistaken for a tag on
-    // import, so wrap it in an escape envelope that is decoded field by field.
-    if (Object.prototype.hasOwnProperty.call(value, '__type')) {
-      return { __type: SERIALIZATION_TAGS.OBJECT, value: fields } satisfies TaggedValue;
+  if (isTrackableContainer(value)) {
+    if (ctx.referenced.has(value)) {
+      const existingId = ctx.encodedIds.get(value);
+      if (existingId !== undefined) {
+        return { __type: SERIALIZATION_TAGS.REF, value: existingId } satisfies TaggedValue;
+      }
+      // Register the ID before encoding children so cyclic back-edges emit `ref`.
+      const id = ctx.nextId++;
+      ctx.encodedIds.set(value, id);
+      const target = serializeContainer(value, ctx);
+      return {
+        __type: SERIALIZATION_TAGS.DEF,
+        value: { id, target },
+      } satisfies TaggedValue;
     }
-    return fields;
+    return serializeContainer(value, ctx);
   }
 
   // JSON-safe primitives pass through unchanged
@@ -248,7 +353,8 @@ function mapFields(
 /**
  * Recursively deserialize a value, converting tagged representations back to native types.
  *
- * Reverses every tag produced by {@link serialize}. A malformed payload for a
+ * Reverses every tag produced by {@link serialize}, restoring cyclic and shared
+ * container identities for `"def"` / `"ref"` tags. A malformed payload for a
  * known tag throws a `TypeError` (or a `RangeError` for an invalid date);
  * unknown tags are returned unchanged with a warning.
  *
@@ -256,6 +362,98 @@ function mapFields(
  * @returns The deserialized value with native types restored.
  */
 export function deserialize(value: unknown): unknown {
+  return deserializeWithContext(value, new Map());
+}
+
+function decodeSetItems(items: unknown, registry: Map<number, unknown>, id?: number): Set<unknown> {
+  if (!Array.isArray(items)) {
+    throw invalidPayload(SERIALIZATION_TAGS.SET, items);
+  }
+  const set = new Set<unknown>();
+  if (id !== undefined) {
+    registry.set(id, set);
+  }
+  for (const item of items) {
+    set.add(deserializeWithContext(item, registry));
+  }
+  return set;
+}
+
+function decodeMapEntries(
+  entries: unknown,
+  registry: Map<number, unknown>,
+  id?: number,
+): Map<unknown, unknown> {
+  if (
+    !Array.isArray(entries) ||
+    !entries.every((entry) => Array.isArray(entry) && entry.length === 2)
+  ) {
+    throw invalidPayload(SERIALIZATION_TAGS.MAP, entries);
+  }
+  const map = new Map<unknown, unknown>();
+  if (id !== undefined) {
+    registry.set(id, map);
+  }
+  for (const [rawKey, rawVal] of entries as [unknown, unknown][]) {
+    map.set(deserializeWithContext(rawKey, registry), deserializeWithContext(rawVal, registry));
+  }
+  return map;
+}
+
+function populatePlainObject(
+  id: number,
+  source: Record<string, unknown>,
+  registry: Map<number, unknown>,
+): Record<string, unknown> {
+  const obj: Record<string, unknown> = Object.create(null);
+  registry.set(id, obj);
+  for (const key of Object.keys(source)) {
+    obj[key] = deserializeWithContext(source[key], registry);
+  }
+  return obj;
+}
+
+function decodeDefinedContainer(
+  id: number,
+  target: unknown,
+  registry: Map<number, unknown>,
+): unknown {
+  if (Array.isArray(target)) {
+    const arr: unknown[] = [];
+    registry.set(id, arr);
+    for (const item of target) {
+      arr.push(deserializeWithContext(item, registry));
+    }
+    return arr;
+  }
+
+  if (isTaggedValue(target)) {
+    switch (target.__type) {
+      case SERIALIZATION_TAGS.SET:
+        return decodeSetItems(target.value, registry, id);
+
+      case SERIALIZATION_TAGS.MAP:
+        return decodeMapEntries(target.value, registry, id);
+
+      case SERIALIZATION_TAGS.OBJECT:
+        if (!isPlainObject(target.value)) {
+          throw invalidPayload(SERIALIZATION_TAGS.OBJECT, target.value);
+        }
+        return populatePlainObject(id, target.value, registry);
+
+      default:
+        throw invalidPayload(SERIALIZATION_TAGS.DEF, target);
+    }
+  }
+
+  if (isPlainObject(target)) {
+    return populatePlainObject(id, target, registry);
+  }
+
+  throw invalidPayload(SERIALIZATION_TAGS.DEF, target);
+}
+
+function deserializeWithContext(value: unknown, registry: Map<number, unknown>): unknown {
   // Check for tagged values first
   if (isTaggedValue(value)) {
     const tag = value.__type;
@@ -304,24 +502,11 @@ export function deserialize(value: unknown): unknown {
         return new Ctor(buffer);
       }
 
-      case SERIALIZATION_TAGS.SET: {
-        const items = deserialize(value.value);
-        if (!Array.isArray(items)) {
-          throw invalidPayload(tag, value.value);
-        }
-        return new Set(items);
-      }
+      case SERIALIZATION_TAGS.SET:
+        return decodeSetItems(value.value, registry);
 
-      case SERIALIZATION_TAGS.MAP: {
-        const entries = deserialize(value.value);
-        if (
-          !Array.isArray(entries) ||
-          !entries.every((entry) => Array.isArray(entry) && entry.length === 2)
-        ) {
-          throw invalidPayload(tag, value.value);
-        }
-        return new Map(entries as [unknown, unknown][]);
-      }
+      case SERIALIZATION_TAGS.MAP:
+        return decodeMapEntries(value.value, registry);
 
       case SERIALIZATION_TAGS.REG_EXP: {
         const { source, flags } = expectStringFields(tag, value.value, [
@@ -336,7 +521,26 @@ export function deserialize(value: unknown): unknown {
         if (!isPlainObject(value.value)) {
           throw invalidPayload(tag, value.value);
         }
-        return mapFields(value.value, deserialize);
+        return mapFields(value.value, (field) => deserializeWithContext(field, registry));
+
+      case SERIALIZATION_TAGS.DEF: {
+        if (!isPlainObject(value.value) || !('id' in value.value) || !('target' in value.value)) {
+          throw invalidPayload(tag, value.value);
+        }
+        const id = expectReferenceId(tag, value.value['id']);
+        if (registry.has(id)) {
+          throw new TypeError(`Duplicate reference id ${id} in backup`);
+        }
+        return decodeDefinedContainer(id, value.value['target'], registry);
+      }
+
+      case SERIALIZATION_TAGS.REF: {
+        const id = expectReferenceId(tag, value.value);
+        if (!registry.has(id)) {
+          throw new TypeError(`Unresolved reference id ${id} in backup`);
+        }
+        return registry.get(id);
+      }
 
       default:
         // Unknown tag — likely written by a newer serializer. Warn so the caller
@@ -350,12 +554,12 @@ export function deserialize(value: unknown): unknown {
 
   // Recursively process arrays
   if (Array.isArray(value)) {
-    return value.map((item) => deserialize(item));
+    return value.map((item) => deserializeWithContext(item, registry));
   }
 
   // Recursively process plain objects
   if (isPlainObject(value)) {
-    return mapFields(value, deserialize);
+    return mapFields(value, (field) => deserializeWithContext(field, registry));
   }
 
   // JSON-safe primitives pass through unchanged

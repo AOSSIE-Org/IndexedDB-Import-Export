@@ -251,4 +251,57 @@ describe('exportDB → importDB round-trip', () => {
 
     expect(normalize(mergeRecords)).toEqual(normalize(overwriteRecords));
   });
+
+  it('round-trip preserves cyclic and shared containers through IndexedDB and JSON', async () => {
+    const sourceDB = uniqueDBName('rt-cycles-src');
+    const targetDB = uniqueDBName('rt-cycles-tgt');
+
+    const cyclicArr: unknown[] = ['head'];
+    cyclicArr.push(cyclicArr);
+
+    const cyclicObj: Record<string, unknown> = { id: 'cycle-rec', label: 'root' };
+    cyclicObj['self'] = cyclicObj;
+
+    const cyclicSet = new Set<unknown>(['member']);
+    cyclicSet.add(cyclicSet);
+
+    const sharedKeyVal = { tag: 'shared' };
+    const cyclicMap = new Map<unknown, unknown>();
+    cyclicMap.set(sharedKeyVal, sharedKeyVal);
+    cyclicMap.set(cyclicMap, 'self-key');
+
+    const record = {
+      id: 'graph-1',
+      cyclicArr,
+      cyclicObj,
+      cyclicSet,
+      cyclicMap,
+      sharedAgain: sharedKeyVal,
+    };
+
+    const db = await createTestDB(sourceDB, 1, [
+      { name: 'graphs', keyPath: 'id', records: [{ value: record }] },
+    ]);
+    db.close();
+
+    // Serialize through JSON text as a real backup file would.
+    const backup = JSON.parse(JSON.stringify(await exportDB({ dbName: sourceDB })));
+    await importDB({ dbName: targetDB, backupData: backup, strategy: 'overwrite' });
+
+    const restoredRecords = await readAllFromStore(targetDB, 'graphs');
+    expect(restoredRecords).toHaveLength(1);
+
+    const restored = restoredRecords[0]!.value as typeof record;
+    expect(restored.cyclicArr[0]).toBe('head');
+    expect(restored.cyclicArr[1]).toBe(restored.cyclicArr);
+    expect(restored.cyclicObj['self']).toBe(restored.cyclicObj);
+    expect(restored.cyclicSet.has('member')).toBe(true);
+    expect(restored.cyclicSet.has(restored.cyclicSet)).toBe(true);
+    expect(restored.cyclicMap.get(restored.cyclicMap)).toBe('self-key');
+    expect(restored.cyclicMap.get(restored.sharedAgain)).toBe(restored.sharedAgain);
+
+    // Re-exporting from target should succeed cleanly as well.
+    const reExport = await exportDB({ dbName: targetDB });
+    expect(reExport.stores['graphs']).toHaveLength(1);
+  });
 });

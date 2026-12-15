@@ -41,6 +41,8 @@ export const SERIALIZATION_TAGS = {
   TYPED_ARRAY: 'typed_array',
   OBJECT: 'object',
   NUMBER: 'number',
+  DEF: 'def',
+  REF: 'ref',
 } as const;
 
 /**
@@ -57,6 +59,8 @@ export const SERIALIZATION_TAGS = {
  * - `"regex"` — RegExp (value is `{ source, flags }`)
  * - `"object"` — escaped plain object that has its own `__type` key (value is its serialized fields)
  * - `"number"`: `NaN`, `Infinity`, `-Infinity` or `-0` (value is `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"`)
+ * - `"def"` — container identity definition `{ id, target }` for cyclic or shared containers
+ * - `"ref"` — reference to a previously defined container ID (`value` is the non-negative integer ID)
  */
 export interface TaggedValue {
   __type: string;

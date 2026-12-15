@@ -280,3 +280,155 @@ describe('special number serialization', () => {
     expect(() => deserialize({ __type: 'number', value: '12' })).toThrow(TypeError);
   });
 });
+
+describe('cyclic and shared-reference serialization', () => {
+  const jsonRoundTrip = (value: unknown) =>
+    deserialize(JSON.parse(JSON.stringify(serialize(value))));
+
+  it('round-trips a self-containing Array', () => {
+    const arr: unknown[] = [1, 'two'];
+    arr.push(arr);
+
+    const direct = deserialize(serialize(arr)) as unknown[];
+    expect(direct[0]).toBe(1);
+    expect(direct[1]).toBe('two');
+    expect(direct[2]).toBe(direct);
+
+    const viaJson = jsonRoundTrip(arr) as unknown[];
+    expect(viaJson[0]).toBe(1);
+    expect(viaJson[2]).toBe(viaJson);
+  });
+
+  it('round-trips self-containing and mutually cyclic plain objects', () => {
+    const a: Record<string, unknown> = { name: 'a' };
+    const b: Record<string, unknown> = { name: 'b', partner: a };
+    a['self'] = a;
+    a['partner'] = b;
+
+    const restored = jsonRoundTrip(a) as Record<string, unknown>;
+    expect(restored['name']).toBe('a');
+    expect(restored['self']).toBe(restored);
+    const restoredB = restored['partner'] as Record<string, unknown>;
+    expect(restoredB['name']).toBe('b');
+    expect(restoredB['partner']).toBe(restored);
+  });
+
+  it('round-trips a cyclic plain object that has its own __type key', () => {
+    const node: Record<string, unknown> = { __type: 'custom-node', value: 42n };
+    node['self'] = node;
+
+    const restored = jsonRoundTrip(node) as Record<string, unknown>;
+    expect(restored['__type']).toBe('custom-node');
+    expect(restored['value']).toBe(42n);
+    expect(restored['self']).toBe(restored);
+  });
+
+  it('round-trips a self-containing Set', () => {
+    const set = new Set<unknown>(['alpha']);
+    set.add(set);
+
+    const restored = jsonRoundTrip(set) as Set<unknown>;
+    expect(restored).toBeInstanceOf(Set);
+    expect(restored.size).toBe(2);
+    expect(restored.has('alpha')).toBe(true);
+    expect(restored.has(restored)).toBe(true);
+  });
+
+  it('round-trips a self-containing Map (key and value)', () => {
+    const map = new Map<unknown, unknown>();
+    map.set(map, map);
+    map.set('self', map);
+
+    const restored = jsonRoundTrip(map) as Map<unknown, unknown>;
+    expect(restored).toBeInstanceOf(Map);
+    expect(restored.size).toBe(2);
+    expect(restored.get(restored)).toBe(restored);
+    expect(restored.get('self')).toBe(restored);
+  });
+
+  it('preserves identity of shared containers across Map keys, values, Sets, Arrays, and objects', () => {
+    const sharedObj = { label: 'shared', amount: 5n };
+    const sharedArr = [10, 20];
+    const sharedSet = new Set(['x']);
+    const sharedMap = new Map<unknown, unknown>([[sharedObj, sharedObj]]);
+
+    const root = {
+      firstRef: sharedObj,
+      secondRef: sharedObj,
+      arrA: sharedArr,
+      arrB: sharedArr,
+      setA: sharedSet,
+      setB: sharedSet,
+      mapA: sharedMap,
+      mapB: sharedMap,
+      listWithObj: [sharedObj],
+      setWithObj: new Set([sharedObj]),
+    };
+
+    const restored = jsonRoundTrip(root) as typeof root;
+    expect(restored.firstRef).toBe(restored.secondRef);
+    expect(restored.arrA).toBe(restored.arrB);
+    expect(restored.setA).toBe(restored.setB);
+    expect(restored.mapA).toBe(restored.mapB);
+
+    const [entry] = [...restored.mapA.entries()];
+    expect(entry![0]).toBe(restored.firstRef);
+    expect(entry![1]).toBe(restored.firstRef);
+    expect(restored.listWithObj[0]).toBe(restored.firstRef);
+    expect(restored.setWithObj.has(restored.firstRef)).toBe(true);
+  });
+
+  it('keeps prototype-pollution defense intact for cyclic objects with __proto__ keys', () => {
+    const maliciousJson =
+      '{"__type":"def","value":{"id":0,"target":{"__proto__":{"polluted":true},"self":{"__type":"ref","value":0}}}}';
+
+    const restored = deserialize(JSON.parse(maliciousJson)) as Record<string, unknown>;
+    expect(({} as Record<string, unknown>)['polluted']).toBeUndefined();
+    expect(Object.getPrototypeOf(restored)).toBeNull();
+    expect(restored['self']).toBe(restored);
+    expect((restored['__proto__'] as Record<string, unknown>)['polluted']).toBe(true);
+  });
+
+  it('rejects invalid, unresolved, forward, or duplicate reference payloads', () => {
+    // Unresolved reference
+    expect(() => deserialize({ __type: 'ref', value: 0 })).toThrow(TypeError);
+    // Invalid reference IDs
+    expect(() => deserialize({ __type: 'ref', value: '0' })).toThrow(TypeError);
+    expect(() => deserialize({ __type: 'ref', value: -1 })).toThrow(TypeError);
+    expect(() => deserialize({ __type: 'ref', value: 1.5 })).toThrow(TypeError);
+    // Forward reference (ref appears before def)
+    expect(() =>
+      deserialize([
+        { __type: 'ref', value: 0 },
+        { __type: 'def', value: { id: 0, target: [] } },
+      ]),
+    ).toThrow(TypeError);
+    // Malformed def payloads
+    expect(() => deserialize({ __type: 'def', value: 'bad' })).toThrow(TypeError);
+    expect(() => deserialize({ __type: 'def', value: { id: -1, target: [] } })).toThrow(TypeError);
+    expect(() => deserialize({ __type: 'def', value: { id: 0, target: 123 } })).toThrow(TypeError);
+    expect(() =>
+      deserialize({ __type: 'def', value: { id: 0, target: { __type: 'ref', value: 0 } } }),
+    ).toThrow(TypeError);
+    // Duplicate ID definition
+    expect(() =>
+      deserialize({
+        __type: 'def',
+        value: { id: 0, target: [{ __type: 'def', value: { id: 0, target: [] } }] },
+      }),
+    ).toThrow(TypeError);
+    // Malformed container inside def
+    expect(() =>
+      deserialize({ __type: 'def', value: { id: 0, target: { __type: 'set', value: {} } } }),
+    ).toThrow(TypeError);
+    expect(() =>
+      deserialize({
+        __type: 'def',
+        value: { id: 0, target: { __type: 'map', value: [['missing-value']] } },
+      }),
+    ).toThrow(TypeError);
+    expect(() =>
+      deserialize({ __type: 'def', value: { id: 0, target: { __type: 'object', value: [] } } }),
+    ).toThrow(TypeError);
+  });
+});
