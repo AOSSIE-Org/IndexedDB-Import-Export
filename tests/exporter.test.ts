@@ -272,3 +272,19 @@ describe('exportDB', () => {
     expect(exportedDate.getTime()).toBeLessThanOrEqual(after.getTime());
   });
 });
+
+describe('exportDB error handling', () => {
+  it('rejects instead of hanging when a record cannot be serialized', async () => {
+    const dbName = uniqueDBName('invalid-date');
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'events',
+        keyPath: 'id',
+        records: [{ value: { id: 1, when: new Date('not a date') } }],
+      },
+    ]);
+    db.close();
+
+    await expect(exportDB({ dbName })).rejects.toThrow();
+  });
+});
