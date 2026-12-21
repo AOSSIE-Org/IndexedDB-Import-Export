@@ -52,7 +52,18 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   // `deserialize` must also recurse into them — otherwise nested tagged values
   // are left encoded on a direct `serialize` -> `deserialize` round-trip.
   const proto = Object.getPrototypeOf(value);
-  return proto === Object.prototype || proto === null;
+  return proto === null || Object.getPrototypeOf(proto) === null;
+}
+
+/** Check the Date internal slot rather than a realm-specific constructor or spoofable tag. */
+function isDate(value: unknown): value is Date {
+  if (typeof value !== 'object' || value === null) return false;
+  try {
+    Date.prototype.getTime.call(value);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -191,8 +202,11 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
-  if (value instanceof Date) {
-    return { __type: SERIALIZATION_TAGS.DATE, value: value.toISOString() } satisfies TaggedValue;
+  if (isDate(value)) {
+    return {
+      __type: SERIALIZATION_TAGS.DATE,
+      value: Date.prototype.toISOString.call(value),
+    } satisfies TaggedValue;
   }
 
   if (value instanceof Set) {

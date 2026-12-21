@@ -1,4 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
+import { runInNewContext } from 'node:vm';
 import { serialize, deserialize } from '../src/serialization/index.js';
 
 describe('bigint serialization', () => {
@@ -25,6 +26,24 @@ describe('bigint serialization', () => {
 });
 
 describe('Date serialization', () => {
+  it('preserves a Date created in another JavaScript context', () => {
+    const foreignDate = runInNewContext('new Date(0)');
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(foreignDate))));
+    expect(restored).toBeInstanceOf(Date);
+    expect((restored as Date).getTime()).toBe(0);
+  });
+  it('preserves a Date with a custom object tag', () => {
+    const date = new Date(0);
+    Object.defineProperty(date, Symbol.toStringTag, { value: 'Custom' });
+    expect((deserialize(serialize(date)) as Date).getTime()).toBe(0);
+  });
+
+  it('recurses into a record created in another JavaScript context', () => {
+    const record = runInNewContext('({ at: new Date(0) })');
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(record)))) as { at: Date };
+    expect(restored.at).toBeInstanceOf(Date);
+    expect(restored.at.getTime()).toBe(0);
+  });
   it('round-trips current date preserving the instant', () => {
     const now = new Date();
     const restored = deserialize(serialize(now)) as Date;
