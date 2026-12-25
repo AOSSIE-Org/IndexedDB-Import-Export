@@ -502,26 +502,38 @@ export async function importDB(options: ImportOptions): Promise<void> {
     // Open a single readwrite transaction across all target stores
     const transaction = db.transaction(targetStores, 'readwrite');
 
-    const insertPromises = targetStores.map((storeName) => {
-      const store = transaction.objectStore(storeName);
-      const records = stores[storeName] ?? [];
-      return insertRecords(store, records, strategy);
-    });
-
-    await Promise.all(insertPromises);
-
-    // Wait for the transaction to complete
-    await new Promise<void>((resolve, reject) => {
+    // Settles once the transaction has committed or fully rolled back.
+    const finished = new Promise<void>((resolve, reject) => {
       transaction.oncomplete = () => {
         resolve();
-      };
-      transaction.onerror = () => {
-        reject(new Error(`Import transaction failed: ${String(transaction.error)}`));
       };
       transaction.onabort = () => {
         reject(new Error(`Import transaction aborted: ${String(transaction.error)}`));
       };
     });
+
+    try {
+      await Promise.all(
+        targetStores.map((storeName) => {
+          const store = transaction.objectStore(storeName);
+          const records = stores[storeName] ?? [];
+          return insertRecords(store, records, strategy);
+        }),
+      );
+    } catch (error) {
+      // A failed request aborts the transaction by itself, but an error thrown while
+      // queuing a record (malformed value, missing key) does not. Without this, the
+      // records queued before it would still be committed.
+      try {
+        transaction.abort();
+      } catch {
+        // Already aborted.
+      }
+      await finished.catch(() => undefined);
+      throw error;
+    }
+
+    await finished;
   } finally {
     db.close();
   }

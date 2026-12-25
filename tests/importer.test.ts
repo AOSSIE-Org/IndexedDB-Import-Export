@@ -325,6 +325,35 @@ describe('importDB', () => {
     });
   });
 
+  it.each([
+    ['has no key', { key: 2, value: { noId: true } }],
+    ['cannot be deserialized', { key: 2, value: { id: 2, d: { __type: 'date', value: 'bad' } } }],
+  ])('merge writes nothing when a later record %s', async (_, badRecord) => {
+    const dbName = uniqueDBName('merge-rollback');
+    const storeSchema = { keyPath: 'id', autoIncrement: false, indexes: [] };
+
+    const db = await createTestDB(dbName, 1, [
+      { name: 'other', keyPath: 'id' },
+      { name: 'items', keyPath: 'id', records: [{ value: { id: 1, v: 'old' } }] },
+    ]);
+    db.close();
+
+    const backup = buildBackup({
+      schema: { other: storeSchema, items: storeSchema },
+      stores: {
+        other: [{ key: 1, value: { id: 1 } }],
+        items: [{ key: 1, value: { id: 1, v: 'new' } }, badRecord],
+      },
+    });
+
+    await expect(importDB({ dbName, backupData: backup, strategy: 'merge' })).rejects.toThrow();
+
+    expect(await readAllFromStore(dbName, 'items')).toEqual([
+      { key: 1, value: { id: 1, v: 'old' } },
+    ]);
+    expect(await readAllFromStore(dbName, 'other')).toEqual([]);
+  });
+
   it('merge with new stores triggers version bump', async () => {
     const dbName = uniqueDBName('merge-new-store');
 
