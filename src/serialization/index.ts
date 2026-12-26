@@ -98,13 +98,18 @@ const TYPED_ARRAY_CONSTRUCTORS: Readonly<Record<string, ArrayBufferViewConstruct
  * payloads are still recursed into as user records.
  */
 function isTaggedValue(value: unknown): value is TaggedValue {
+  if (!isPlainObject(value) || typeof value['__type'] !== 'string') {
+    return false;
+  }
+  // Records with their own `__type` key are always escaped on export, so a bare
+  // undefined marker can only come from the serializer. Recognize it even
+  // without a payload so a missing `value` is rejected rather than imported as
+  // an ordinary object.
+  if (value['__type'] === SERIALIZATION_TAGS.UNDEFINED) {
+    return true;
+  }
   return (
-    isPlainObject(value) &&
-    typeof value['__type'] === 'string' &&
-    'value' in value &&
-    (typeof value['value'] === 'string' ||
-      value['__type'] === SERIALIZATION_TAGS.UNDEFINED ||
-      STRUCTURED_TAGS.has(value['__type']))
+    'value' in value && (typeof value['value'] === 'string' || STRUCTURED_TAGS.has(value['__type']))
   );
 }
 

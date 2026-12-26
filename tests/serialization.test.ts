@@ -341,6 +341,18 @@ describe('undefined serialization', () => {
     expect(() => deserialize({ __type: 'undefined', value })).toThrow(TypeError);
   });
 
+  it('rejects an undefined marker with no payload', () => {
+    expect(() => deserialize({ __type: 'undefined' })).toThrow(TypeError);
+    expect(() => deserialize({ field: { __type: 'undefined' } })).toThrow(TypeError);
+    expect(() => deserialize([{ __type: 'undefined' }])).toThrow(TypeError);
+  });
+
+  it('preserves an application record shaped like an undefined marker without a payload', () => {
+    const record = { __type: 'undefined' };
+    const restored = deserialize(JSON.parse(JSON.stringify(serialize(record))));
+    expect(restored).toEqual(record);
+  });
+
   it('preserves an application record shaped like a malformed undefined tag when escaped', () => {
     const record = { __type: 'undefined', value: { previous: undefined } };
     const restored = deserialize(JSON.parse(JSON.stringify(serialize(record)))) as typeof record;
