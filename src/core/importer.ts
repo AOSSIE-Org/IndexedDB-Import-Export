@@ -348,23 +348,48 @@ async function openDatabaseForImport(
   });
 }
 
+/** A backup record after its key and value have been decoded. */
+interface DecodedRecord {
+  key: unknown;
+  value: unknown;
+}
+
 /**
- * Insert records into a single object store.
+ * Decode every selected record from its tagged representation.
  *
- * Each record is deserialized from its tagged representation back to
- * native JavaScript types before insertion.
+ * This runs before the database is opened, so a malformed value rejects the
+ * import before the `"overwrite"` strategy deletes the existing database.
+ *
+ * @param stores - The selected serialized records, keyed by store name.
+ * @returns The decoded records, keyed by store name.
+ */
+function decodeStores(
+  stores: Record<string, Array<{ key: unknown; value: unknown }>>,
+): Record<string, DecodedRecord[]> {
+  const decoded: Record<string, DecodedRecord[]> = {};
+  for (const [storeName, records] of Object.entries(stores)) {
+    decoded[storeName] = records.map((record) => ({
+      key: deserialize(record.key),
+      value: deserialize(record.value),
+    }));
+  }
+  return decoded;
+}
+
+/**
+ * Insert decoded records into a single object store.
  *
  * In merge mode, `put()` is used to upsert records (add or update by key).
  * In overwrite mode, `add()` is used since the store is guaranteed to be empty.
  *
  * @param store - The IDBObjectStore to insert records into.
- * @param records - The serialized records from the backup.
+ * @param records - The decoded records from the backup.
  * @param strategy - The import strategy.
  * @returns A promise that resolves when all records are inserted.
  */
 function insertRecords(
   store: IDBObjectStore,
-  records: Array<{ key: unknown; value: unknown }>,
+  records: DecodedRecord[],
   strategy: 'overwrite' | 'merge',
 ): Promise<void> {
   return new Promise((resolve, reject) => {
@@ -376,10 +401,7 @@ function insertRecords(
       return;
     }
 
-    for (const serializedRecord of records) {
-      const value = deserialize(serializedRecord.value);
-      const key = deserialize(serializedRecord.key);
-
+    for (const { key, value } of records) {
       // For stores with out-of-line keys (keyPath is null), pass the key explicitly.
       // For inline-key stores, IDB extracts the key from the value automatically.
       const hasInlineKey = store.keyPath !== null;
@@ -486,6 +508,11 @@ export async function importDB(options: ImportOptions): Promise<void> {
     }
   }
 
+  // Decode every selected record before opening the database. Under "overwrite"
+  // opening deletes the existing database, so a malformed value must reject the
+  // import first rather than leave an empty replacement behind.
+  const decodedStores = decodeStores(stores);
+
   const db = await openDatabaseForImport(dbName, backupData.databaseVersion, schema, strategy);
 
   try {
@@ -514,13 +541,13 @@ export async function importDB(options: ImportOptions): Promise<void> {
     try {
       const insertPromises = targetStores.map((storeName) => {
         const store = transaction.objectStore(storeName);
-        const records = stores[storeName] ?? [];
+        const records = decodedStores[storeName] ?? [];
         return insertRecords(store, records, strategy);
       });
       await Promise.all([...insertPromises, completion]);
     } catch (error) {
-      // A decoder exception is not an IndexedDB request failure. Without an
-      // explicit abort, earlier queued writes can still commit.
+      // A rejected insert does not always abort the transaction by itself.
+      // Without an explicit abort, earlier queued writes can still commit.
       try {
         transaction.abort();
       } catch (abortError) {

@@ -197,6 +197,38 @@ describe('exportDB → importDB round-trip', () => {
     expect(restored.map(({ value }) => value)).toStrictEqual([original]);
   });
 
+  it('leaves the existing database intact when overwrite meets a malformed record', async () => {
+    const dbName = uniqueDBName('rt-invalid-tag-overwrite');
+    const original = { id: 1, name: 'before' };
+    const db = await createTestDB(dbName, 1, [
+      { name: 'items', keyPath: 'id', records: [{ value: original }] },
+    ]);
+    db.close();
+
+    const backup = await exportDB({ dbName });
+    backup.stores.items = [
+      { key: 1, value: { id: 1, name: 'after' } },
+      { key: 2, value: { id: 2, name: { __type: 'undefined' } } },
+    ];
+    let confirmed = false;
+    await expect(
+      importDB({
+        dbName,
+        backupData: backup,
+        strategy: 'overwrite',
+        onBeforeImport: () => {
+          confirmed = true;
+          return true;
+        },
+      }),
+    ).rejects.toThrow(TypeError);
+
+    // The import was confirmed, but decoding failed before the delete.
+    expect(confirmed).toBe(true);
+    const restored = await readAllFromStore(dbName, 'items');
+    expect(restored.map(({ value }) => value)).toStrictEqual([original]);
+  });
+
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
     const targetDB = uniqueDBName('rt-schema-tgt');
