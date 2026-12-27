@@ -21,9 +21,6 @@
 
 <!-- Organization/Project Social Handles -->
 <p align="center">
-<a href="https://t.me/StabilityNexus">
-<img src="https://img.shields.io/badge/Telegram-black?style=flat&logo=telegram&logoColor=white&logoSize=auto&color=24A1DE" alt="Telegram Badge"/></a>
-&nbsp;&nbsp;
 <a href="https://x.com/aossie_org">
 <img src="https://img.shields.io/twitter/follow/aossie_org" alt="X (formerly Twitter) Badge"/></a>
 &nbsp;&nbsp;
@@ -307,9 +304,25 @@ const backup = await readFileAsJSON(file);
 
 ---
 
+## Development
+
+Run the test suite (Vitest), linter, and format check before opening a PR:
+
+```bash
+npm test               # run the Vitest suite
+npm run lint            # ESLint
+npm run format:check     # Prettier check
+```
+
+This library has a single runtime dependency (`idb`) — discuss any new runtime dependency in an issue first; devDependencies for build/test tooling are fine. It ships both ESM and CJS builds with TypeScript declarations (via `tsup`), so avoid APIs that only work in one module format.
+
+Post your PR and issue updates in the [#indexeddb-import-export channel](https://discord.com/channels/1022871757289422898/1509409386102259803) on Discord.
+
+---
+
 ## Contributing
 
-Contributions are welcome! If you would like to contribute, please refer to [CONTRIBUTING.md](./CONTRIBUTING.md).
+Please follow AOSSIE's [Contribution Guidelines](./CONTRIBUTING.md).
 
 ---
 
