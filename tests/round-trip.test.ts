@@ -247,7 +247,7 @@ describe('exportDB → importDB round-trip', () => {
         }),
       ).rejects.toThrow(TypeError);
 
-      // The import was confirmed, but decoding failed before the delete.
+      // The import was confirmed, but decoding failed before any writes.
       expect(confirmed).toBe(true);
       const restored = await readAllFromStore(dbName, 'items');
       expect(restored.map(({ value }) => value)).toStrictEqual([original]);

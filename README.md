@@ -264,11 +264,18 @@ await importDB({
 });
 ```
 
+An overwrite commits the replacement together with its records. A failed insert leaves the
+previous records, schema and database version intact. A fresh database uses the backup version.
+An existing database keeps the higher of its current and backup versions. Changing its schema
+requires at least one version increase. If your app opens a fixed version, check that it can
+open the resulting database. With an unchanged schema and version, clearing the stores preserves
+their auto-increment counters.
+
 > **Note:** `storeNames` scopes both schema and records, mirroring `exportDB`. An excluded store is
 > neither populated nor created, so importing with `storeNames` is equivalent to importing a backup
 > that was exported with the same selection. Under `merge`, an excluded store that already exists is
-> left untouched and one that is missing stays missing. Under `overwrite` — which deletes and
-> recreates the database — an excluded store is **absent afterwards even if it existed before**, so
+> left untouched and one that is missing stays missing. Under `overwrite`, an excluded store
+> is **absent afterwards even if it existed before**, so
 > prefer `merge` for a partial restore unless the selected stores are meant to be the whole
 > database. Names not present in the backup are ignored, and an empty array selects nothing at all
 > — no records restored and no stores created, so under `overwrite` the result is an empty database.

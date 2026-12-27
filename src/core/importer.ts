@@ -38,100 +38,150 @@ function buildImportSummary(
   };
 }
 
-/**
- * Delete an IndexedDB database by name.
- *
- * A blocked delete cannot be cancelled: it stays queued and runs as soon as the
- * other connections close. So `blocked` is not treated as a failure. The promise
- * stays pending until the delete actually runs, and the import then goes on to
- * restore the backup, instead of rejecting while the delete is still queued.
- *
- * @param dbName - The name of the database to delete.
- * @returns A promise that resolves when the database is deleted.
- */
-function deleteDatabase(dbName: string): Promise<void> {
+/** Only an identical schema can be replaced in a normal readwrite transaction. */
+function matchesSchema(db: IDBDatabase, schema: ExportFormat['schema']): boolean {
+  const names = Object.keys(schema);
+  if (
+    names.length !== db.objectStoreNames.length ||
+    names.some((name) => !db.objectStoreNames.contains(name))
+  ) {
+    return false;
+  }
+  if (!names.length) return true;
+  const tx = db.transaction(names);
+  return Object.entries(schema).every(([name, expected]) => {
+    const store = tx.objectStore(name);
+    if (
+      store.autoIncrement !== expected.autoIncrement ||
+      JSON.stringify(store.keyPath) !== JSON.stringify(expected.keyPath) ||
+      store.indexNames.length !== expected.indexes.length
+    ) {
+      return false;
+    }
+    const indexes = new Map(expected.indexes.map((index) => [index.name, index]));
+    return Array.from(store.indexNames).every((indexName) => {
+      const index = store.index(indexName);
+      const target = indexes.get(indexName);
+      return (
+        target !== undefined &&
+        index.unique === target.unique &&
+        index.multiEntry === target.multiEntry &&
+        JSON.stringify(index.keyPath) === JSON.stringify(target.keyPath)
+      );
+    });
+  });
+}
+
+/** Probe without committing a new empty database or changing the installed version. */
+function inspectTarget(
+  dbName: string,
+  version: number,
+  schema: ExportFormat['schema'],
+): Promise<{ current: number; reuse: boolean }> {
   return new Promise((resolve, reject) => {
-    const request = indexedDB.deleteDatabase(dbName);
-
-    request.onsuccess = () => {
-      resolve();
+    const request = indexedDB.open(dbName);
+    let fresh = false;
+    request.onupgradeneeded = () => {
+      fresh = true;
+      request.transaction!.abort();
     };
-
-    request.onerror = () => {
-      reject(new Error(`Failed to delete database "${dbName}": ${String(request.error)}`));
+    request.onerror = (event) => {
+      if (fresh && request.error?.name === 'AbortError') {
+        event.preventDefault();
+        resolve({ current: 0, reuse: false });
+      } else reject(request.error);
+    };
+    request.onsuccess = () => {
+      const db = request.result;
+      try {
+        resolve({ current: db.version, reuse: db.version >= version && matchesSchema(db, schema) });
+      } catch (err) {
+        reject(err);
+      } finally {
+        db.close();
+      }
     };
   });
 }
 
 /**
- * Make sure no other connection holds the database open before it is deleted.
- *
- * A blocked `deleteDatabase()` request cannot be cancelled: it stays queued and
- * deletes the database as soon as the other connections close, even after the
- * import has rejected. A blocked version-change request *can* be cancelled,
- * because its upgrade transaction can be aborted. So this opens the database at
- * the next version first and always aborts that upgrade, so the database keeps
- * its version on every path. If the request is blocked, it rejects right away;
- * the upgrade is still aborted if it runs later.
- *
- * @param dbName - The name of the database that is about to be deleted.
- * @returns A promise that resolves when no other connection is open.
+ * Rebuild the schema and write the records in one upgrade. For an identical schema
+ * at an installed version, abort the upgrade as a lock check, then replace the
+ * contents in a single transaction without invalidating version-pinned clients.
  */
-function ensureNoOtherConnections(dbName: string): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const probeRequest = indexedDB.open(dbName);
-
-    probeRequest.onerror = () => {
-      reject(new Error(`Failed to open database "${dbName}": ${String(probeRequest.error)}`));
-    };
-
-    probeRequest.onsuccess = () => {
-      const probeDb = probeRequest.result;
-      const nextVersion = probeDb.version + 1;
-      probeDb.close();
-
-      const blockedError = new Error(
-        `Overwrite of database "${dbName}" blocked: another connection is open. ` +
-          'The database was not changed. Close all other connections to this database and try again.',
+async function overwriteDatabase(
+  dbName: string,
+  version: number,
+  schema: ExportFormat['schema'],
+  records: Record<string, DecodedRecord[]>,
+): Promise<void> {
+  const { current, reuse } = await inspectTarget(dbName, version, schema);
+  const changed = new Error(`Database "${dbName}" changed during overwrite. Please retry.`);
+  await new Promise<void>((resolve, reject) => {
+    const request = indexedDB.open(dbName, Math.max(current + 1, version));
+    let blocked = false;
+    let probe = false;
+    let upgraded = false;
+    let failure: unknown;
+    request.onblocked = () => {
+      blocked = true;
+      reject(
+        new Error(
+          `Overwrite of database "${dbName}" blocked. Close other connections and try again.`,
+        ),
       );
-
-      let blocked = false;
-      let upgradeAborted = false;
-      const request = indexedDB.open(dbName, nextVersion);
-
-      request.onupgradeneeded = () => {
-        // Never commit the probe upgrade. Aborting it on every path keeps the
-        // database at its original version, even if the delete later fails.
-        upgradeAborted = true;
-        request.transaction?.abort();
-      };
-
-      request.onsuccess = () => {
-        // Only reached when the upgrade did not run: another connection moved
-        // the database to `nextVersion` between the two opens, and it may still
-        // be open. Treat this like a blocked probe instead of deleting.
-        request.result.close();
-        reject(blockedError);
-      };
-
-      request.onerror = (event) => {
-        if (upgradeAborted && request.error?.name === 'AbortError') {
-          // Expected error from the deliberate abort above.
-          event.preventDefault();
-          if (!blocked) {
-            resolve();
-          }
-          return;
+    };
+    request.onupgradeneeded = (event) => {
+      const tx = request.transaction!;
+      // A blocked request remains queued after rejection. Never let it write later.
+      if (blocked || event.oldVersion !== current) {
+        failure = changed;
+        tx.abort();
+        return;
+      }
+      if (reuse) {
+        probe = true;
+        tx.abort();
+        return;
+      }
+      try {
+        const db = request.result;
+        for (const name of Array.from(db.objectStoreNames)) db.deleteObjectStore(name);
+        createStoresFromSchema(db, schema);
+        upgraded = true;
+        for (const name of Object.keys(schema)) {
+          queueRecords(tx.objectStore(name), records[name] ?? [], 'overwrite');
         }
-        reject(new Error(`Failed to open database "${dbName}": ${String(request.error)}`));
-      };
-
-      request.onblocked = () => {
-        blocked = true;
-        reject(blockedError);
-      };
+      } catch (error) {
+        failure = error;
+        tx.abort();
+      }
+    };
+    request.onerror = (event) => {
+      if (probe && request.error?.name === 'AbortError') {
+        event.preventDefault();
+        resolve();
+      } else reject(failure ?? request.error);
+    };
+    request.onsuccess = () => {
+      request.result.close();
+      if (upgraded) resolve();
+      else reject(changed);
     };
   });
+  if (!reuse) return;
+  const db = await new Promise<IDBDatabase>((resolve, reject) => {
+    const request = indexedDB.open(dbName, current);
+    request.onupgradeneeded = () => request.transaction!.abort();
+    request.onerror = () => reject(request.error);
+    request.onsuccess = () => resolve(request.result);
+  });
+  try {
+    if (!matchesSchema(db, schema)) throw changed;
+    await writeStores(db, Object.keys(schema), records, 'overwrite');
+  } finally {
+    db.close();
+  }
 }
 
 /**
@@ -160,38 +210,15 @@ function selectStores<T>(
  *
  * @param db - The IDBDatabase instance being upgraded.
  * @param schema - The schema definitions from the backup.
- * @param strategy - The import strategy being used.
  */
-function createStoresFromSchema(
-  db: IDBDatabase,
-  schema: Record<string, StoreSchema>,
-  strategy: 'overwrite' | 'merge',
-): void {
+function createStoresFromSchema(db: IDBDatabase, schema: Record<string, StoreSchema>): void {
   for (const [storeName, storeSchema] of Object.entries(schema)) {
-    let store: IDBObjectStore;
-
-    if (db.objectStoreNames.contains(storeName)) {
-      if (strategy === 'overwrite') {
-        // In overwrite mode on a fresh DB, this shouldn't happen,
-        // but handle it defensively
-        db.deleteObjectStore(storeName);
-        store = db.createObjectStore(storeName, {
-          keyPath: storeSchema.keyPath ?? undefined,
-          autoIncrement: storeSchema.autoIncrement,
-        });
-      } else {
-        // Merge mode: store already exists, skip creation.
-        // We cannot access the store for index creation outside a
-        // versionchange transaction that actually changes the version,
-        // so we skip index modification in merge mode.
-        continue;
-      }
-    } else {
-      store = db.createObjectStore(storeName, {
-        keyPath: storeSchema.keyPath ?? undefined,
-        autoIncrement: storeSchema.autoIncrement,
-      });
-    }
+    // An existing store in merge mode keeps its indexes and records.
+    if (db.objectStoreNames.contains(storeName)) continue;
+    const store = db.createObjectStore(storeName, {
+      keyPath: storeSchema.keyPath ?? undefined,
+      autoIncrement: storeSchema.autoIncrement,
+    });
 
     // Create indexes on the newly created store
     for (const indexSchema of storeSchema.indexes) {
@@ -203,63 +230,12 @@ function createStoresFromSchema(
   }
 }
 
-/**
- * Open (or create) a database matching the backup schema.
- *
- * For the `"overwrite"` strategy, the existing database is deleted first,
- * then a new database is created with the backup's version and schema.
- *
- * For the `"merge"` strategy, the database is opened with a version bump
- * (if new stores need to be added), or at the current version if no
- * structural changes are required.
- *
- * Only the stores in `schema` are created. When the caller narrowed the import
- * with `storeNames`, the excluded stores are therefore never created here — under
- * `"merge"` that also means their absence does not trigger a version bump.
- *
- * @param dbName - The name of the database to open.
- * @param databaseVersion - The database version recorded in the backup.
- * @param schema - The schema definitions to create, already narrowed to the caller's selection.
- * @param strategy - The import strategy.
- * @returns A promise that resolves to the opened IDBDatabase.
- */
-async function openDatabaseForImport(
+/** Open the current database, creating only missing stores for a merge. */
+function openDatabaseForMerge(
   dbName: string,
   databaseVersion: number,
   schema: Record<string, StoreSchema>,
-  strategy: 'overwrite' | 'merge',
 ): Promise<IDBDatabase> {
-  if (strategy === 'overwrite') {
-    // Fail before deleting if another connection would block the delete,
-    // because a blocked delete cannot be cancelled.
-    await ensureNoOtherConnections(dbName);
-
-    // Delete the existing database entirely. A connection opened after the
-    // check above can still block the delete; it then waits rather than rejects.
-    await deleteDatabase(dbName);
-
-    // Recreate with the backup's version and schema. Once the database is
-    // deleted, the import must finish, so a blocked open waits as well: if it
-    // rejected, the queued upgrade would still run later and leave the database
-    // recreated but empty.
-    return new Promise((resolve, reject) => {
-      const request = indexedDB.open(dbName, databaseVersion);
-
-      request.onupgradeneeded = () => {
-        const db = request.result;
-        createStoresFromSchema(db, schema, strategy);
-      };
-
-      request.onsuccess = () => {
-        resolve(request.result);
-      };
-
-      request.onerror = () => {
-        reject(new Error(`Failed to create database "${dbName}": ${String(request.error)}`));
-      };
-    });
-  }
-
   // Merge strategy: open at a higher version if new stores are needed
   return new Promise((resolve, reject) => {
     // First, probe the current version
@@ -304,7 +280,7 @@ async function openDatabaseForImport(
 
       upgradeRequest.onupgradeneeded = () => {
         const db = upgradeRequest.result;
-        createStoresFromSchema(db, schema, strategy);
+        createStoresFromSchema(db, schema);
       };
 
       upgradeRequest.onsuccess = () => resolve(upgradeRequest.result);
@@ -329,7 +305,7 @@ async function openDatabaseForImport(
 
           createRequest.onupgradeneeded = () => {
             const db = createRequest.result;
-            createStoresFromSchema(db, schema, strategy);
+            createStoresFromSchema(db, schema);
           };
 
           createRequest.onsuccess = () => resolve(createRequest.result);
@@ -357,8 +333,7 @@ interface DecodedRecord {
 /**
  * Decode every selected record from its tagged representation.
  *
- * This runs before the database is opened, so a malformed value rejects the
- * import before the `"overwrite"` strategy deletes the existing database.
+ * Reject malformed values before opening the database.
  *
  * @param stores - The selected serialized records, keyed by store name.
  * @returns The decoded records, keyed by store name.
@@ -366,7 +341,7 @@ interface DecodedRecord {
 function decodeStores(
   stores: Record<string, Array<{ key: unknown; value: unknown }>>,
 ): Record<string, DecodedRecord[]> {
-  const decoded: Record<string, DecodedRecord[]> = {};
+  const decoded: Record<string, DecodedRecord[]> = Object.create(null);
   for (const [storeName, records] of Object.entries(stores)) {
     decoded[storeName] = records.map((record) => ({
       key: deserialize(record.key),
@@ -376,55 +351,41 @@ function decodeStores(
   return decoded;
 }
 
-/**
- * Insert decoded records into a single object store.
- *
- * In merge mode, `put()` is used to upsert records (add or update by key).
- * In overwrite mode, `add()` is used since the store is guaranteed to be empty.
- *
- * @param store - The IDBObjectStore to insert records into.
- * @param records - The decoded records from the backup.
- * @param strategy - The import strategy.
- * @returns A promise that resolves when all records are inserted.
- */
-function insertRecords(
+/** Queue requests synchronously. Unhandled request errors abort the entire transaction. */
+function queueRecords(
   store: IDBObjectStore,
   records: DecodedRecord[],
   strategy: 'overwrite' | 'merge',
+): void {
+  const method = strategy === 'merge' ? 'put' : 'add';
+  for (const { key, value } of records) {
+    if (store.keyPath !== null) store[method](value);
+    else store[method](value, key as IDBValidKey);
+  }
+}
+
+/** Resolve only after commit, and wait for rollback even for synchronous key errors. */
+function writeStores(
+  db: IDBDatabase,
+  names: string[],
+  records: Record<string, DecodedRecord[]>,
+  strategy: 'overwrite' | 'merge',
 ): Promise<void> {
+  if (!names.length) return Promise.resolve();
   return new Promise((resolve, reject) => {
-    let completed = 0;
-    const total = records.length;
-
-    if (total === 0) {
-      resolve();
-      return;
-    }
-
-    for (const { key, value } of records) {
-      // For stores with out-of-line keys (keyPath is null), pass the key explicitly.
-      // For inline-key stores, IDB extracts the key from the value automatically.
-      const hasInlineKey = store.keyPath !== null;
-      let request: IDBRequest;
-
-      if (strategy === 'merge') {
-        request = hasInlineKey ? store.put(value) : store.put(value, key as IDBValidKey);
-      } else {
-        request = hasInlineKey ? store.add(value) : store.add(value, key as IDBValidKey);
+    const tx = db.transaction(names, 'readwrite');
+    let failure: unknown;
+    tx.oncomplete = () => resolve();
+    tx.onabort = () => reject(failure ?? tx.error ?? new Error('Import transaction aborted'));
+    try {
+      for (const name of names) {
+        const store = tx.objectStore(name);
+        if (strategy === 'overwrite') store.clear();
+        queueRecords(store, records[name] ?? [], strategy);
       }
-
-      request.onsuccess = () => {
-        completed++;
-        if (completed === total) {
-          resolve();
-        }
-      };
-
-      request.onerror = () => {
-        reject(
-          new Error(`Failed to insert record into store "${store.name}": ${String(request.error)}`),
-        );
-      };
+    } catch (error) {
+      failure = error;
+      tx.abort();
     }
   });
 }
@@ -433,8 +394,7 @@ function insertRecords(
  * Import data from a JSON backup into an IndexedDB database.
  *
  * Supports two strategies:
- * - `"overwrite"` — Deletes the existing database, recreates it from the backup
- *   schema, and inserts all backup records. This is a clean restore.
+ * - `"overwrite"` — Atomically replaces the selected schema and records.
  * - `"merge"` — Opens the existing database, creates any missing stores from the
  *   backup schema, and upserts records (add new, update existing by key).
  *
@@ -445,7 +405,7 @@ function insertRecords(
  * @param options.storeNames - Optional list of store names to restore. If omitted, every store in
  *   the backup is restored. The selection scopes both schema and records, so an excluded store is
  *   never created: under `"merge"` an excluded store that is missing stays missing (and does not
- *   trigger a version bump), and under `"overwrite"` — which recreates the database from scratch —
+ *   trigger a version bump), and under `"overwrite"` — which replaces the entire schema —
  *   an excluded store is absent afterwards even if it existed before.
  * @param options.onBeforeImport - Optional hook called with a summary of the backup (narrowed to
  *   any `storeNames` selection) before anything is written; return `false` to abort the import
@@ -497,10 +457,7 @@ export async function importDB(options: ImportOptions): Promise<void> {
   const schema = selectStores(backupData.schema, selected);
   const stores = selectStores(backupData.stores, selected);
 
-  // Give the caller a chance to inspect and reject the backup before any
-  // destructive work. This runs before openDatabaseForImport, which deletes the
-  // database under the "overwrite" strategy. Selection above is side-effect free,
-  // so the summary reflects the selected stores, i.e. what will actually be written.
+  // The caller sees exactly the selected stores before any writes.
   if (onBeforeImport) {
     const proceed = await onBeforeImport(buildImportSummary(backupData, schema, stores));
     if (!proceed) {
@@ -508,57 +465,14 @@ export async function importDB(options: ImportOptions): Promise<void> {
     }
   }
 
-  // Decode every selected record before opening the database. Under "overwrite"
-  // opening deletes the existing database, so a malformed value must reject the
-  // import first rather than leave an empty replacement behind.
   const decodedStores = decodeStores(stores);
-
-  const db = await openDatabaseForImport(dbName, backupData.databaseVersion, schema, strategy);
-
+  if (strategy === 'overwrite') {
+    return overwriteDatabase(dbName, backupData.databaseVersion, schema, decodedStores);
+  }
+  const db = await openDatabaseForMerge(dbName, backupData.databaseVersion, schema);
   try {
-    // Determine which stores to populate from the backup
-    const dbStoreNames = Array.from(db.objectStoreNames);
-
-    // Only insert into stores that exist in both the (selected) backup and the database
-    const targetStores = Object.keys(stores).filter((name) => dbStoreNames.includes(name));
-
-    if (targetStores.length === 0) {
-      return;
-    }
-
-    // Open a single readwrite transaction across all target stores
-    const transaction = db.transaction(targetStores, 'readwrite');
-
-    const completion = new Promise<void>((resolve, reject) => {
-      transaction.oncomplete = () => {
-        resolve();
-      };
-      transaction.onabort = () => {
-        reject(new Error(`Import transaction aborted: ${String(transaction.error)}`));
-      };
-    });
-
-    try {
-      const insertPromises = targetStores.map((storeName) => {
-        const store = transaction.objectStore(storeName);
-        const records = decodedStores[storeName] ?? [];
-        return insertRecords(store, records, strategy);
-      });
-      await Promise.all([...insertPromises, completion]);
-    } catch (error) {
-      // A rejected insert does not always abort the transaction by itself.
-      // Without an explicit abort, earlier queued writes can still commit.
-      try {
-        transaction.abort();
-      } catch (abortError) {
-        if (!(abortError instanceof DOMException) || abortError.name !== 'InvalidStateError') {
-          throw abortError;
-        }
-      }
-      // Do not report failure until the transaction finishes rolling back.
-      await completion.catch(() => undefined);
-      throw error;
-    }
+    const names = Object.keys(stores).filter((name) => db.objectStoreNames.contains(name));
+    await writeStores(db, names, decodedStores, 'merge');
   } finally {
     db.close();
   }
