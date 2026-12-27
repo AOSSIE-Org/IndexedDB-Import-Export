@@ -330,6 +330,19 @@ describe('undefined serialization', () => {
     expect(() => deserialize([{ __type: 'array_hole', value: 'invalid' }])).toThrow(TypeError);
   });
 
+  it('rejects hole markers outside array slots and preserves escaped records', () => {
+    for (const marker of [
+      { __type: 'array_hole', value: '' },
+      { __type: 'array_hole', value: null },
+      { __type: 'array_hole' },
+    ]) {
+      expect(() => deserialize(marker)).toThrow(TypeError);
+      expect(() => deserialize({ field: marker })).toThrow(TypeError);
+      const escaped = JSON.parse(JSON.stringify(serialize({ field: marker })));
+      expect(deserialize(escaped)).toEqual({ field: marker });
+    }
+  });
+
   it.each([
     { value: 'x' },
     { value: null },

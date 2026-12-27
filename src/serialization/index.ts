@@ -94,18 +94,19 @@ const TYPED_ARRAY_CONSTRUCTORS: Readonly<Record<string, ArrayBufferViewConstruct
  * String payloads are always treated as tags (the original format, and the
  * forward-compatibility path for unknown tags). Non-string payloads are only
  * treated as tags for known structured tags and the reserved undefined
- * marker, whose payload must be validated. Unknown tags with non-string
+ * and array hole markers. Unknown tags with non-string
  * payloads are still recursed into as user records.
  */
 function isTaggedValue(value: unknown): value is TaggedValue {
   if (!isPlainObject(value) || typeof value['__type'] !== 'string') {
     return false;
   }
-  // Records with their own `__type` key are always escaped on export, so a bare
-  // undefined marker can only come from the serializer. Recognize it even
-  // without a payload so a missing `value` is rejected rather than imported as
-  // an ordinary object.
-  if (value['__type'] === SERIALIZATION_TAGS.UNDEFINED) {
+  // Export escapes records with their own `__type`. Recognize reserved markers
+  // even without a payload so malformed backups fail before any writes.
+  if (
+    value['__type'] === SERIALIZATION_TAGS.UNDEFINED ||
+    value['__type'] === SERIALIZATION_TAGS.ARRAY_HOLE
+  ) {
     return true;
   }
   return (
@@ -304,6 +305,10 @@ export function deserialize(value: unknown): unknown {
           throw invalidPayload(tag, value.value);
         }
         return undefined;
+
+      case SERIALIZATION_TAGS.ARRAY_HOLE:
+        // The array decoder handles holes before recursing into each element.
+        throw invalidPayload(tag, value.value);
 
       case SERIALIZATION_TAGS.DATE: {
         const date = new Date(expectString(tag, value.value));

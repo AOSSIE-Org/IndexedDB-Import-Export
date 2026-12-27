@@ -177,7 +177,7 @@ describe('exportDB → importDB round-trip', () => {
     expect(value.ratio).toBeNaN();
   });
 
-  it('rolls back earlier record updates when decoding a later record rejects', async () => {
+  it('rejects a malformed record before writing any merge updates', async () => {
     const dbName = uniqueDBName('rt-invalid-tag-merge');
     const original = { id: 1, name: 'before' };
     const db = await createTestDB(dbName, 1, [
@@ -197,37 +197,62 @@ describe('exportDB → importDB round-trip', () => {
     expect(restored.map(({ value }) => value)).toStrictEqual([original]);
   });
 
-  it('leaves the existing database intact when overwrite meets a malformed record', async () => {
-    const dbName = uniqueDBName('rt-invalid-tag-overwrite');
+  it('rolls back a queued merge update when a later put throws', async () => {
+    const dbName = uniqueDBName('rt-invalid-key-merge');
     const original = { id: 1, name: 'before' };
     const db = await createTestDB(dbName, 1, [
       { name: 'items', keyPath: 'id', records: [{ value: original }] },
     ]);
     db.close();
 
-    const backup = await exportDB({ dbName });
-    backup.stores.items = [
+    const backupData = await exportDB({ dbName });
+    backupData.stores.items = [
       { key: 1, value: { id: 1, name: 'after' } },
-      { key: 2, value: { id: 2, name: { __type: 'undefined' } } },
+      // Both values decode, but the second put needs an inline id and throws synchronously.
+      { key: 2, value: { name: 'missing id' } },
     ];
-    let confirmed = false;
-    await expect(
-      importDB({
-        dbName,
-        backupData: backup,
-        strategy: 'overwrite',
-        onBeforeImport: () => {
-          confirmed = true;
-          return true;
-        },
-      }),
-    ).rejects.toThrow(TypeError);
 
-    // The import was confirmed, but decoding failed before the delete.
-    expect(confirmed).toBe(true);
+    await expect(importDB({ dbName, backupData, strategy: 'merge' })).rejects.toMatchObject({
+      name: 'DataError',
+    });
     const restored = await readAllFromStore(dbName, 'items');
     expect(restored.map(({ value }) => value)).toStrictEqual([original]);
   });
+
+  it.each([{ __type: 'undefined' }, { __type: 'array_hole', value: null }])(
+    'preserves existing data when overwrite encounters an invalid $__type marker',
+    async (marker) => {
+      const dbName = uniqueDBName('rt-invalid-tag-overwrite');
+      const original = { id: 1, name: 'before' };
+      const db = await createTestDB(dbName, 1, [
+        { name: 'items', keyPath: 'id', records: [{ value: original }] },
+      ]);
+      db.close();
+
+      const backup = await exportDB({ dbName });
+      backup.stores.items = [
+        { key: 1, value: { id: 1, name: 'after' } },
+        { key: 2, value: { id: 2, name: marker } },
+      ];
+      let confirmed = false;
+      await expect(
+        importDB({
+          dbName,
+          backupData: backup,
+          strategy: 'overwrite',
+          onBeforeImport: () => {
+            confirmed = true;
+            return true;
+          },
+        }),
+      ).rejects.toThrow(TypeError);
+
+      // The import was confirmed, but decoding failed before the delete.
+      expect(confirmed).toBe(true);
+      const restored = await readAllFromStore(dbName, 'items');
+      expect(restored.map(({ value }) => value)).toStrictEqual([original]);
+    },
+  );
 
   it('round-trip preserves multiple stores with indexes', async () => {
     const sourceDB = uniqueDBName('rt-schema-src');
