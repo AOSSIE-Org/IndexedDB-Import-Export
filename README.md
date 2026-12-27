@@ -152,6 +152,8 @@ The library produces a self-describing JSON structure:
 
 All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged. Older readers cannot restore `undefined` values or sparse array holes from the new markers. Upgrade readers before importing backups that use these markers.
 
+Each hole is still written as its own marker, so the JSON for a sparse array grows with its `length`, not with the number of entries it holds. Very large sparse arrays (for example `length: 1e7` with a few entries) produce correspondingly large backups and may exceed the browser's memory budget during export. A more compact hole encoding would be a backup-format change and belongs with the compatibility policy in [#159](https://github.com/AOSSIE-Org/IndexedDB-Import-Export/issues/159).
+
 ---
 
 ## Getting Started

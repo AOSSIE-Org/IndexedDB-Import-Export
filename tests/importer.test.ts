@@ -101,7 +101,9 @@ describe('importDB', () => {
         ],
       },
     });
-    await expect(importDB({ dbName, backupData, strategy: 'overwrite' })).rejects.toThrow();
+    await expect(importDB({ dbName, backupData, strategy: 'overwrite' })).rejects.toMatchObject({
+      name: 'ConstraintError',
+    });
     const after = await exportDB({ dbName });
     expect(after.databaseVersion).toBe(3);
     expect(after.schema).toStrictEqual(before.schema);

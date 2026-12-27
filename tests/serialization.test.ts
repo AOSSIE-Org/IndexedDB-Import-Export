@@ -326,6 +326,22 @@ describe('undefined serialization', () => {
     expect(direct).toStrictEqual(restored);
   });
 
+  it('reuses one frozen hole marker and keeps the per-index backup format', () => {
+    const sparse = new Array<unknown>(4);
+    sparse[2] = 'x';
+    const encoded = serialize(sparse) as unknown[];
+
+    expect(encoded[0]).toBe(encoded[1]);
+    expect(encoded[0]).toBe(encoded[3]);
+    expect(Object.isFrozen(encoded[0])).toBe(true);
+    expect(JSON.parse(JSON.stringify(encoded))).toStrictEqual([
+      { __type: 'array_hole', value: '' },
+      { __type: 'array_hole', value: '' },
+      'x',
+      { __type: 'array_hole', value: '' },
+    ]);
+  });
+
   it('rejects a malformed hole marker inside an array rather than dropping the index', () => {
     expect(() => deserialize([{ __type: 'array_hole', value: 'invalid' }])).toThrow(TypeError);
   });

@@ -144,6 +144,11 @@ async function overwriteDatabase(
         tx.abort();
         return;
       }
+      // A queued write that fails later aborts the upgrade, and the open request
+      // would then report only AbortError. Keep the write's own error.
+      tx.onabort = () => {
+        failure ??= tx.error;
+      };
       try {
         const db = request.result;
         for (const name of Array.from(db.objectStoreNames)) db.deleteObjectStore(name);

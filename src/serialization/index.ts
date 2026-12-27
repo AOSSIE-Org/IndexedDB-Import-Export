@@ -137,6 +137,15 @@ function expectStringFields<K extends string>(
 }
 
 /**
+ * Every hole shares this frozen marker, so a sparse array does not allocate an
+ * object per absent index. The JSON output is unchanged.
+ */
+const ARRAY_HOLE: Readonly<TaggedValue> = Object.freeze({
+  __type: SERIALIZATION_TAGS.ARRAY_HOLE,
+  value: '',
+} satisfies TaggedValue);
+
+/**
  * Recursively serialize a value, converting non-JSON-safe types to tagged representations.
  *
  * Currently handles:
@@ -230,9 +239,7 @@ export function serialize(value: unknown): unknown {
   // JSON cannot distinguish absent indices from undefined entries on its own.
   if (Array.isArray(value)) {
     return Array.from({ length: value.length }, (_, index) =>
-      Object.prototype.hasOwnProperty.call(value, index)
-        ? serialize(value[index])
-        : ({ __type: SERIALIZATION_TAGS.ARRAY_HOLE, value: '' } satisfies TaggedValue),
+      Object.prototype.hasOwnProperty.call(value, index) ? serialize(value[index]) : ARRAY_HOLE,
     );
   }
 
