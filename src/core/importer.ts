@@ -356,6 +356,25 @@ function decodeStores(
   return decoded;
 }
 
+/**
+ * Keep the serialized records of the named stores that the backup contains.
+ *
+ * @param stores - The selected serialized records, keyed by store name.
+ * @param names - The stores to keep.
+ * @returns The records of those stores, keyed by store name.
+ */
+function pickStores(
+  stores: Record<string, Array<{ key: unknown; value: unknown }>>,
+  names: string[],
+): Record<string, Array<{ key: unknown; value: unknown }>> {
+  const picked: Record<string, Array<{ key: unknown; value: unknown }>> = Object.create(null);
+  for (const name of names) {
+    const records = Object.prototype.hasOwnProperty.call(stores, name) ? stores[name] : undefined;
+    if (records) picked[name] = records;
+  }
+  return picked;
+}
+
 /** Queue requests synchronously. Unhandled request errors abort the entire transaction. */
 function queueRecords(
   store: IDBObjectStore,
@@ -470,13 +489,21 @@ export async function importDB(options: ImportOptions): Promise<void> {
     }
   }
 
-  const decodedStores = decodeStores(stores);
+  // Decode only the stores this import can write, so an entry that would never be
+  // written cannot reject the restore. Schema stores are decoded before the database
+  // is opened, which keeps a malformed value from deleting or upgrading anything.
+  const decodedStores = decodeStores(pickStores(stores, Object.keys(schema)));
   if (strategy === 'overwrite') {
     return overwriteDatabase(dbName, backupData.databaseVersion, schema, decodedStores);
   }
   const db = await openDatabaseForMerge(dbName, backupData.databaseVersion, schema);
   try {
     const names = Object.keys(stores).filter((name) => db.objectStoreNames.contains(name));
+    // A records-only entry is written only when the destination already has its store.
+    const extra = names.filter(
+      (name) => !Object.prototype.hasOwnProperty.call(decodedStores, name),
+    );
+    Object.assign(decodedStores, decodeStores(pickStores(stores, extra)));
     await writeStores(db, names, decodedStores, 'merge');
   } finally {
     db.close();

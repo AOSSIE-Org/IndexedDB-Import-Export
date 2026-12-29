@@ -197,6 +197,25 @@ describe('exportDB → importDB round-trip', () => {
     expect(restored.map(({ value }) => value)).toStrictEqual([original]);
   });
 
+  it('ignores a malformed records-only entry the import would not write', async () => {
+    for (const strategy of ['overwrite', 'merge'] as const) {
+      const dbName = uniqueDBName(`rt-unused-entry-${strategy}`);
+      const original = { id: 1, name: 'before' };
+      const db = await createTestDB(dbName, 1, [
+        { name: 'items', keyPath: 'id', records: [{ value: original }] },
+      ]);
+      db.close();
+
+      const backup = await exportDB({ dbName });
+      backup.stores.items = [{ key: 1, value: { id: 1, name: 'after' } }];
+      backup.stores.orphan = [{ key: 1, value: { __type: 'undefined', value: null } }];
+      await importDB({ dbName, backupData: backup, strategy });
+
+      const restored = await readAllFromStore(dbName, 'items');
+      expect(restored.map(({ value }) => value)).toStrictEqual([{ id: 1, name: 'after' }]);
+    }
+  });
+
   it('rolls back a queued merge update when a later put throws', async () => {
     const dbName = uniqueDBName('rt-invalid-key-merge');
     const original = { id: 1, name: 'before' };
