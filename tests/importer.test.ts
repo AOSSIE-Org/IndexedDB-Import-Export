@@ -34,7 +34,140 @@ function buildBackup(
 }
 
 describe('importDB', () => {
+  it.each([1, 2])(
+    'rolls back inserts and store resets on a missing inline key (backup v%i)',
+    async (databaseVersion) => {
+      const dbName = uniqueDBName('overwrite-abort');
+      const db = await createTestDB(dbName, 1, [
+        { name: 'items', keyPath: 'id', records: [{ value: { id: 1, value: 'before' } }] },
+        { name: 'other', keyPath: 'id', records: [{ value: { id: 1 } }] },
+      ]);
+      db.close();
+      const before = await exportDB({ dbName });
+      const backupData = await exportDB({ dbName });
+      backupData.databaseVersion = databaseVersion;
+      backupData.stores.other = [];
+      backupData.stores.items = [
+        { key: 1, value: { id: 1, value: 'after' } },
+        { key: 2, value: { value: 'no id' } },
+      ];
+      await expect(importDB({ dbName, backupData, strategy: 'overwrite' })).rejects.toThrow();
+      const after = await exportDB({ dbName });
+      expect(after.databaseVersion).toBe(1);
+      expect(after.schema).toStrictEqual(before.schema);
+      expect(after.stores).toStrictEqual(before.stores);
+    },
+  );
+
+  it('rolls back a clear when a duplicate key fails asynchronously in a matching store', async () => {
+    const dbName = uniqueDBName('overwrite-duplicate');
+    const db = await createTestDB(dbName, 2, [
+      { name: 'items', keyPath: 'id', records: [{ value: { id: 1 } }] },
+    ]);
+    db.close();
+    const backupData = await exportDB({ dbName });
+    backupData.stores.items = [
+      { key: 2, value: { id: 2 } },
+      { key: 2, value: { id: 2 } },
+    ];
+    await expect(importDB({ dbName, backupData, strategy: 'overwrite' })).rejects.toMatchObject({
+      name: 'ConstraintError',
+    });
+    const after = await exportDB({ dbName });
+    expect(after.databaseVersion).toBe(2);
+    expect(after.stores.items).toEqual([{ key: 1, value: { id: 1 } }]);
+  });
+
+  it('restores the previous schema and records when a new unique index rejects a write', async () => {
+    const dbName = uniqueDBName('overwrite-index');
+    const db = await createTestDB(dbName, 3, [
+      { name: 'old', keyPath: 'id', records: [{ value: { id: 1 } }] },
+    ]);
+    db.close();
+    const before = await exportDB({ dbName });
+    const backupData = buildBackup({
+      databaseVersion: 3,
+      schema: {
+        users: {
+          keyPath: 'id',
+          autoIncrement: false,
+          indexes: [{ name: 'by_email', keyPath: 'email', unique: true, multiEntry: false }],
+        },
+      },
+      stores: {
+        users: [
+          { key: 1, value: { id: 1, email: 'same' } },
+          { key: 2, value: { id: 2, email: 'same' } },
+        ],
+      },
+    });
+    await expect(importDB({ dbName, backupData, strategy: 'overwrite' })).rejects.toMatchObject({
+      name: 'ConstraintError',
+    });
+    const after = await exportDB({ dbName });
+    expect(after.databaseVersion).toBe(3);
+    expect(after.schema).toStrictEqual(before.schema);
+    expect(after.stores).toStrictEqual(before.stores);
+    backupData.stores.users!.pop();
+    await importDB({ dbName, backupData, strategy: 'overwrite' });
+    const restored = await exportDB({ dbName });
+    expect(restored.databaseVersion).toBe(4);
+    expect(restored.schema).toEqual(backupData.schema);
+    expect(restored.stores).toEqual(backupData.stores);
+  });
+
+  it('keeps the installed version for a compatible older backup and clears omitted records', async () => {
+    const dbName = uniqueDBName('overwrite-existing');
+    const db = await createTestDB(dbName, 4, [
+      { name: 'items', keyPath: 'id', records: [{ value: { id: 1 } }] },
+    ]);
+    db.close();
+    const backupData = await exportDB({ dbName });
+    backupData.databaseVersion = 2;
+    backupData.stores = {};
+    await importDB({ dbName, backupData, strategy: 'overwrite' });
+    const after = await exportDB({ dbName });
+    expect(after.databaseVersion).toBe(4);
+    expect(after.stores.items).toEqual([]);
+  });
+
   // ─── Happy-path tests ──────────────────────────────────────────────
+
+  it('keeps the auto-increment counter on a same-version overwrite', async () => {
+    const dbName = uniqueDBName('overwrite-counter');
+    const db = await createTestDB(dbName, 1, [
+      { name: 'items', autoIncrement: true, records: [{ key: 100, value: 'old' }] },
+    ]);
+    try {
+      const tx = db.transaction('items', 'readwrite');
+      tx.objectStore('items').delete(100);
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
+    const backupData = await exportDB({ dbName });
+    expect(backupData.stores.items).toEqual([]);
+    await importDB({ dbName, backupData, strategy: 'overwrite' });
+    const reopened = await new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(dbName, 1);
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+    try {
+      const tx = reopened.transaction('items', 'readwrite');
+      const add = tx.objectStore('items').add('new');
+      await new Promise<void>((resolve, reject) => {
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+      expect(add.result).toBe(101);
+    } finally {
+      reopened.close();
+    }
+  });
 
   it('imports into a fresh (non-existent) database', async () => {
     const dbName = uniqueDBName('fresh');
@@ -870,7 +1003,7 @@ describe('importDB — onBeforeImport hook', () => {
   it('aborts without writing or deleting when the hook returns false', async () => {
     const dbName = uniqueDBName('hook-false');
 
-    // Pre-populate the database so we can prove the overwrite delete never ran.
+    // Pre-populate the database so we can prove the overwrite never ran.
     const db = await createTestDB(dbName, 1, [
       {
         name: 'items',
@@ -1079,38 +1212,41 @@ describe('importDB — onBeforeImport hook', () => {
 });
 
 describe('importDB — blocked "overwrite"', () => {
-  it('leaves the database intact after the blocking connection closes', async () => {
-    const dbName = uniqueDBName('blocked-overwrite');
+  it.each([1, 2])(
+    'leaves the database intact after a blocked v%i overwrite',
+    async (databaseVersion) => {
+      const dbName = uniqueDBName('blocked-overwrite');
 
-    // An open connection that ignores versionchange, like another tab would
-    const db = await createTestDB(dbName, 1, [
-      {
-        name: 'users',
-        keyPath: 'id',
-        records: [{ value: { id: 1, name: 'Alice' } }],
-      },
-    ]);
+      // An open connection that ignores versionchange, like another tab would
+      const db = await createTestDB(dbName, 1, [
+        {
+          name: 'users',
+          keyPath: 'id',
+          records: [{ value: { id: 1, name: 'Alice' } }],
+        },
+      ]);
 
-    const backup = buildBackup({
-      databaseVersion: 1,
-      schema: { users: { keyPath: 'id', autoIncrement: false, indexes: [] } },
-      stores: { users: [{ key: 2, value: { id: 2, name: 'Bob' } }] },
-    });
+      const backup = buildBackup({
+        databaseVersion,
+        schema: { users: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+        stores: { users: [{ key: 2, value: { id: 2, name: 'Bob' } }] },
+      });
 
-    await expect(importDB({ dbName, backupData: backup, strategy: 'overwrite' })).rejects.toThrow(
-      /blocked/,
-    );
+      await expect(importDB({ dbName, backupData: backup, strategy: 'overwrite' })).rejects.toThrow(
+        /blocked/,
+      );
 
-    // Closing the blocking connection must not let a queued delete run
-    db.close();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+      // Closing the blocking connection must not let a queued overwrite run
+      db.close();
+      await new Promise((resolve) => setTimeout(resolve, 50));
 
-    const after = await exportDB({ dbName });
-    // The aborted probe upgrade must not bump the version
-    expect(after.databaseVersion).toBe(1);
-    expect(Object.keys(after.schema)).toEqual(['users']);
-    expect(after.stores['users']!.map((r) => r.value)).toEqual([{ id: 1, name: 'Alice' }]);
-  });
+      const after = await exportDB({ dbName });
+      // The aborted probe upgrade must not bump the version
+      expect(after.databaseVersion).toBe(1);
+      expect(Object.keys(after.schema)).toEqual(['users']);
+      expect(after.stores['users']!.map((r) => r.value)).toEqual([{ id: 1, name: 'Alice' }]);
+    },
+  );
 
   it('proceeds when the other connection closes itself on versionchange', async () => {
     const dbName = uniqueDBName('versionchange-close');
@@ -1167,7 +1303,7 @@ describe('importDB — blocked "overwrite"', () => {
     expect(records.map((r) => r.value)).toEqual([{ id: 2, name: 'Bob' }]);
   });
 
-  it('waits instead of rejecting when a connection reopens after the check', async () => {
+  it('preserves a connection that immediately reopens after the lock check', async () => {
     const dbName = uniqueDBName('reopen-on-versionchange');
 
     const db = await createTestDB(dbName, 1, [
@@ -1178,61 +1314,36 @@ describe('importDB — blocked "overwrite"', () => {
       },
     ]);
 
-    // An app that closes on versionchange and reconnects at once. The reopened
-    // connection is queued behind the import's check, so it is open again by
-    // the time the import deletes the database, and it ignores versionchange.
-    let reopened: IDBDatabase | undefined;
-    db.onversionchange = () => {
-      db.close();
-      const request = indexedDB.open(dbName);
-      request.onsuccess = () => {
-        reopened = request.result;
+    // A tab that immediately reopens after versionchange must see the committed
+    // replacement at the same version, with no delayed delete behind it.
+    const reopened = new Promise<IDBDatabase>((resolve, reject) => {
+      db.onversionchange = () => {
+        db.close();
+        const request = indexedDB.open(dbName, 1);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
       };
-    };
-
+    });
     const backup = buildBackup({
       databaseVersion: 1,
       schema: { users: { keyPath: 'id', autoIncrement: false, indexes: [] } },
       stores: { users: [{ key: 2, value: { id: 2, name: 'Bob' } }] },
     });
 
-    // Observe the real delete request, so the test checks the pending state
-    // only after the delete has actually reported `blocked`.
-    let markDeleteBlocked!: () => void;
-    const deleteBlocked = new Promise<void>((resolve) => {
-      markDeleteBlocked = resolve;
-    });
-    const originalDelete = indexedDB.deleteDatabase.bind(indexedDB);
-    const deleteSpy = vi.spyOn(indexedDB, 'deleteDatabase').mockImplementation((name) => {
-      const request = originalDelete(name);
-      request.addEventListener('blocked', () => markDeleteBlocked());
-      return request;
-    });
-
-    let outcome: { status: 'resolved' } | { status: 'rejected'; error: unknown } | undefined;
-    const importing = importDB({ dbName, backupData: backup, strategy: 'overwrite' }).then(
-      () => {
-        outcome = { status: 'resolved' };
-      },
-      (error: unknown) => {
-        outcome = { status: 'rejected', error };
-      },
-    );
-
+    const [connection] = await Promise.all([
+      reopened,
+      importDB({ dbName, backupData: backup, strategy: 'overwrite' }),
+    ]);
     try {
-      // An early rejection settles `importing` first instead of hanging here
-      await Promise.race([deleteBlocked, importing]);
-      expect(reopened).toBeDefined();
-      // A blocked delete cannot be cancelled, so the import must not give up on it
-      expect(outcome).toBeUndefined();
+      expect(connection.version).toBe(1);
+      const rows = await new Promise<unknown[]>((resolve, reject) => {
+        const request = connection.transaction('users').objectStore('users').getAll();
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => reject(request.error);
+      });
+      expect(rows).toEqual([{ id: 2, name: 'Bob' }]);
     } finally {
-      reopened?.close();
-      deleteSpy.mockRestore();
+      connection.close();
     }
-
-    await importing;
-    expect(outcome).toEqual({ status: 'resolved' });
-    const records = await readAllFromStore(dbName, 'users');
-    expect(records.map((r) => r.value)).toEqual([{ id: 2, name: 'Bob' }]);
   });
 });

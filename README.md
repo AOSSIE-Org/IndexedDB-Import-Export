@@ -147,8 +147,12 @@ The library produces a self-describing JSON structure:
 | `RegExp` | `"regex"` | `{ "source": "...", "flags": "..." }` |
 | Plain object with its own `__type` key | `"object"` | The object's serialized fields (escapes records that would look like a tag) |
 | `NaN`, `Infinity`, `-Infinity`, `-0` | `"number"` | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"` |
+| `undefined` | `"undefined"` | `""` (keeps undefined fields and array, `Set` and `Map` entries, which JSON would drop or turn into `null`) |
+| Sparse array hole | `"array_hole"` | `""` (array-only marker; restores an absent index without changing length) |
 
-All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
+All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged. Older readers cannot restore `undefined` values or sparse array holes from the new markers. Upgrade readers before importing backups that use these markers.
+
+Each hole is still written as its own marker, so the JSON for a sparse array grows with its `length`, not with the number of entries it holds. Very large sparse arrays (for example `length: 1e7` with a few entries) produce correspondingly large backups and may exceed the browser's memory budget during export. A more compact hole encoding would be a backup-format change and belongs with the compatibility policy in [#159](https://github.com/AOSSIE-Org/IndexedDB-Import-Export/issues/159).
 
 ---
 
@@ -259,11 +263,18 @@ await importDB({
 });
 ```
 
+An overwrite commits the replacement together with its records. A failed insert leaves the
+previous records, schema and database version intact. A fresh database uses the backup version.
+An existing database keeps the higher of its current and backup versions. Changing its schema
+requires at least one version increase. If your app opens a fixed version, check that it can
+open the resulting database. With an unchanged schema and version, clearing the stores preserves
+their auto-increment counters.
+
 > **Note:** `storeNames` scopes both schema and records, mirroring `exportDB`. An excluded store is
 > neither populated nor created, so importing with `storeNames` is equivalent to importing a backup
 > that was exported with the same selection. Under `merge`, an excluded store that already exists is
-> left untouched and one that is missing stays missing. Under `overwrite` — which deletes and
-> recreates the database — an excluded store is **absent afterwards even if it existed before**, so
+> left untouched and one that is missing stays missing. Under `overwrite`, an excluded store
+> is **absent afterwards even if it existed before**, so
 > prefer `merge` for a partial restore unless the selected stores are meant to be the whole
 > database. Names not present in the backup are ignored, and an empty array selects nothing at all
 > — no records restored and no stores created, so under `overwrite` the result is an empty database.

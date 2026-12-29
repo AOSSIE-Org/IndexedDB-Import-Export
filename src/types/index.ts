@@ -41,6 +41,8 @@ export const SERIALIZATION_TAGS = {
   TYPED_ARRAY: 'typed_array',
   OBJECT: 'object',
   NUMBER: 'number',
+  UNDEFINED: 'undefined',
+  ARRAY_HOLE: 'array_hole',
 } as const;
 
 /**
@@ -57,6 +59,8 @@ export const SERIALIZATION_TAGS = {
  * - `"regex"` — RegExp (value is `{ source, flags }`)
  * - `"object"` — escaped plain object that has its own `__type` key (value is its serialized fields)
  * - `"number"`: `NaN`, `Infinity`, `-Infinity` or `-0` (value is `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"`)
+ * - `"undefined"` — undefined (value is an empty string)
+ * - `"array_hole"` — absent array index, valid only in an array (value is an empty string)
  */
 export interface TaggedValue {
   __type: string;
@@ -125,7 +129,9 @@ export interface ImportOptions {
   backupData: ExportFormat;
   /**
    * The import strategy to use:
-   * - `"overwrite"` — Delete the existing database and recreate it from the backup.
+   * - `"overwrite"` — Atomically replace all stores and records. Keep the current
+   *   version for a matching schema unless the backup version is higher. A schema
+   *   change needs at least the next version. IndexedDB cannot downgrade in place.
    * - `"merge"` — Keep existing data and add/update records from the backup.
    */
   strategy: 'overwrite' | 'merge';
@@ -137,7 +143,7 @@ export interface ImportOptions {
    * {@link ExportOptions.storeNames}: an excluded store is neither populated nor
    * created. Under `"merge"` an excluded store that already exists is left
    * untouched, and one that is missing stays missing. Under `"overwrite"` — which
-   * recreates the database from scratch — an excluded store is absent afterwards
+   * replaces the entire schema — an excluded store is absent afterwards
    * even if it existed before, so prefer `"merge"` for a partial restore unless
    * the selected stores are meant to be the whole database.
    *

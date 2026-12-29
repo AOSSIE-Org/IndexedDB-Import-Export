@@ -93,16 +93,24 @@ const TYPED_ARRAY_CONSTRUCTORS: Readonly<Record<string, ArrayBufferViewConstruct
  *
  * String payloads are always treated as tags (the original format, and the
  * forward-compatibility path for unknown tags). Non-string payloads are only
- * treated as tags for the structured tags this version knows about, so user
- * records shaped like `{ __type, value: {...} }` are still recursed into and
- * their nested tagged values decoded.
+ * treated as tags for known structured tags and the reserved undefined
+ * and array hole markers. Unknown tags with non-string
+ * payloads are still recursed into as user records.
  */
 function isTaggedValue(value: unknown): value is TaggedValue {
+  if (!isPlainObject(value) || typeof value['__type'] !== 'string') {
+    return false;
+  }
+  // Export escapes records with their own `__type`. Recognize reserved markers
+  // even without a payload so malformed backups fail before any writes.
+  if (
+    value['__type'] === SERIALIZATION_TAGS.UNDEFINED ||
+    value['__type'] === SERIALIZATION_TAGS.ARRAY_HOLE
+  ) {
+    return true;
+  }
   return (
-    isPlainObject(value) &&
-    typeof value['__type'] === 'string' &&
-    'value' in value &&
-    (typeof value['value'] === 'string' || STRUCTURED_TAGS.has(value['__type']))
+    'value' in value && (typeof value['value'] === 'string' || STRUCTURED_TAGS.has(value['__type']))
   );
 }
 
@@ -129,6 +137,15 @@ function expectStringFields<K extends string>(
 }
 
 /**
+ * Every hole shares this frozen marker, so a sparse array does not allocate an
+ * object per absent index. The JSON output is unchanged.
+ */
+const ARRAY_HOLE: Readonly<TaggedValue> = Object.freeze({
+  __type: SERIALIZATION_TAGS.ARRAY_HOLE,
+  value: '',
+} satisfies TaggedValue);
+
+/**
  * Recursively serialize a value, converting non-JSON-safe types to tagged representations.
  *
  * Currently handles:
@@ -142,9 +159,12 @@ function expectStringFields<K extends string>(
  * - `RegExp` → `{ __type: "regex", value: { source, flags } }`
  * - plain object with its own `__type` key → `{ __type: "object", value: { ...fields } }`
  * - `NaN`, `Infinity`, `-Infinity` and `-0` → `{ __type: "number", value: "NaN" }` etc.
+ * - `undefined` → `{ __type: "undefined", value: "" }`
  *
  * JSON-safe primitives (string, finite number, boolean, null) pass through unchanged.
  * Plain objects and arrays are recursively processed.
+ *
+ * Array holes use an array-only tag so they remain absent after a JSON round-trip.
  *
  * Cyclic structures are not supported and overflow the stack; values that
  * appear more than once are copied, not shared, on restore.
@@ -179,6 +199,12 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
+  // JSON.stringify drops object fields that are undefined and writes undefined
+  // array, Set and Map entries as null.
+  if (value === undefined) {
+    return { __type: SERIALIZATION_TAGS.UNDEFINED, value: '' } satisfies TaggedValue;
+  }
+
   if (typeof value === 'bigint') {
     return { __type: SERIALIZATION_TAGS.BIGINT, value: value.toString() } satisfies TaggedValue;
   }
@@ -210,9 +236,11 @@ export function serialize(value: unknown): unknown {
     } satisfies TaggedValue;
   }
 
-  // Recursively process arrays
+  // JSON cannot distinguish absent indices from undefined entries on its own.
   if (Array.isArray(value)) {
-    return value.map((item) => serialize(item));
+    return Array.from({ length: value.length }, (_, index) =>
+      Object.prototype.hasOwnProperty.call(value, index) ? serialize(value[index]) : ARRAY_HOLE,
+    );
   }
 
   // Recursively process plain objects
@@ -279,6 +307,15 @@ export function deserialize(value: unknown): unknown {
           default:
             throw invalidPayload(tag, value.value);
         }
+      case SERIALIZATION_TAGS.UNDEFINED:
+        if (value.value !== '') {
+          throw invalidPayload(tag, value.value);
+        }
+        return undefined;
+
+      case SERIALIZATION_TAGS.ARRAY_HOLE:
+        // The array decoder handles holes before recursing into each element.
+        throw invalidPayload(tag, value.value);
 
       case SERIALIZATION_TAGS.DATE: {
         const date = new Date(expectString(tag, value.value));
@@ -348,9 +385,20 @@ export function deserialize(value: unknown): unknown {
     }
   }
 
-  // Recursively process arrays
   if (Array.isArray(value)) {
-    return value.map((item) => deserialize(item));
+    const decoded = new Array<unknown>(value.length);
+    for (let index = 0; index < value.length; index++) {
+      if (!Object.prototype.hasOwnProperty.call(value, index)) continue;
+      const item: unknown = value[index];
+      if (isPlainObject(item) && item['__type'] === SERIALIZATION_TAGS.ARRAY_HOLE) {
+        if (item['value'] !== '') {
+          throw invalidPayload(SERIALIZATION_TAGS.ARRAY_HOLE, item['value']);
+        }
+        continue;
+      }
+      decoded[index] = deserialize(item);
+    }
+    return decoded;
   }
 
   // Recursively process plain objects
