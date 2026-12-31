@@ -413,6 +413,138 @@ describe('importDB', () => {
 
   // ─── Edge cases ────────────────────────────────────────────────────
 
+  it('merge creates missing indexes on existing stores', async () => {
+    const dbName = uniqueDBName('merge-missing-indexes');
+
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'users',
+        keyPath: 'id',
+        records: [{ value: { id: 1, email: 'a@example.com' } }],
+      },
+    ]);
+    db.close();
+
+    const backup = buildBackup({
+      databaseVersion: 1,
+      schema: {
+        users: {
+          keyPath: 'id',
+          autoIncrement: false,
+          indexes: [{ name: 'byEmail', keyPath: 'email', unique: true, multiEntry: false }],
+        },
+      },
+      stores: {
+        users: [{ key: 2, value: { id: 2, email: 'b@example.com' } }],
+      },
+    });
+
+    await importDB({ dbName, backupData: backup, strategy: 'merge' });
+
+    const dbAfter = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    expect(dbAfter.version).toBe(2);
+    const store = dbAfter.transaction('users').objectStore('users');
+    expect(Array.from(store.indexNames)).toContain('byEmail');
+
+    const found = (await new Promise((resolve, reject) => {
+      const req = store.index('byEmail').get('b@example.com');
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    })) as { id: number } | undefined;
+    expect(found?.id).toBe(2);
+    dbAfter.close();
+
+    const records = await readAllFromStore(dbName, 'users');
+    expect(records).toHaveLength(2);
+  });
+
+  it('merge creates missing indexes when a new store triggers the upgrade', async () => {
+    const dbName = uniqueDBName('merge-new-store-indexes');
+
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'users',
+        keyPath: 'id',
+        records: [{ value: { id: 1, email: 'a@example.com' } }],
+      },
+    ]);
+    db.close();
+
+    const backup = buildBackup({
+      databaseVersion: 1,
+      schema: {
+        users: {
+          keyPath: 'id',
+          autoIncrement: false,
+          indexes: [{ name: 'byEmail', keyPath: 'email', unique: true, multiEntry: false }],
+        },
+        settings: { keyPath: 'id', autoIncrement: false, indexes: [] },
+      },
+      stores: {
+        users: [],
+        settings: [{ key: 1, value: { id: 1, theme: 'dark' } }],
+      },
+    });
+
+    await importDB({ dbName, backupData: backup, strategy: 'merge' });
+
+    const dbAfter = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    expect(dbAfter.version).toBe(2);
+    expect(dbAfter.objectStoreNames.contains('settings')).toBe(true);
+    const indexNames = dbAfter.transaction('users').objectStore('users').indexNames;
+    expect(Array.from(indexNames)).toContain('byEmail');
+    dbAfter.close();
+  });
+
+  it('merge keeps same version when indexes already match', async () => {
+    const dbName = uniqueDBName('merge-indexes-match');
+
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'users',
+        keyPath: 'id',
+        indexes: [{ name: 'byEmail', keyPath: 'email', unique: true }],
+        records: [{ value: { id: 1, email: 'a@example.com' } }],
+      },
+    ]);
+    db.close();
+
+    const backup = buildBackup({
+      databaseVersion: 1,
+      schema: {
+        users: {
+          keyPath: 'id',
+          autoIncrement: false,
+          indexes: [{ name: 'byEmail', keyPath: 'email', unique: true, multiEntry: false }],
+        },
+      },
+      stores: {
+        users: [{ key: 2, value: { id: 2, email: 'b@example.com' } }],
+      },
+    });
+
+    await importDB({ dbName, backupData: backup, strategy: 'merge' });
+
+    const dbAfter = await new Promise<IDBDatabase>((resolve, reject) => {
+      const req = indexedDB.open(dbName);
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => reject(req.error);
+    });
+
+    expect(dbAfter.version).toBe(1);
+    dbAfter.close();
+  });
+
   it('merge creates a non-existent database from the backup', async () => {
     const dbName = uniqueDBName('merge-fresh');
     const backup = buildBackup({

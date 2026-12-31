@@ -166,6 +166,7 @@ function createStoresFromSchema(
   db: IDBDatabase,
   schema: Record<string, StoreSchema>,
   strategy: 'overwrite' | 'merge',
+  tx?: IDBTransaction,
 ): void {
   for (const [storeName, storeSchema] of Object.entries(schema)) {
     let store: IDBObjectStore;
@@ -180,10 +181,22 @@ function createStoresFromSchema(
           autoIncrement: storeSchema.autoIncrement,
         });
       } else {
-        // Merge mode: store already exists, skip creation.
-        // We cannot access the store for index creation outside a
-        // versionchange transaction that actually changes the version,
-        // so we skip index modification in merge mode.
+        // Merge mode: store already exists, so it is not recreated.
+        // Inside the versionchange transaction we can still add the
+        // indexes the backup has but this store lacks. Indexes that
+        // already exist are left untouched, even if their definition
+        // differs from the backup.
+        if (tx) {
+          const existingStore = tx.objectStore(storeName);
+          for (const indexSchema of storeSchema.indexes) {
+            if (!existingStore.indexNames.contains(indexSchema.name)) {
+              existingStore.createIndex(indexSchema.name, indexSchema.keyPath, {
+                unique: indexSchema.unique,
+                multiEntry: indexSchema.multiEntry,
+              });
+            }
+          }
+        }
         continue;
       }
     } else {
@@ -210,8 +223,8 @@ function createStoresFromSchema(
  * then a new database is created with the backup's version and schema.
  *
  * For the `"merge"` strategy, the database is opened with a version bump
- * (if new stores need to be added), or at the current version if no
- * structural changes are required.
+ * (if new stores or missing indexes need to be added), or at the current
+ * version if no structural changes are required.
  *
  * Only the stores in `schema` are created. When the caller narrowed the import
  * with `storeNames`, the excluded stores are therefore never created here — under
@@ -277,13 +290,32 @@ async function openDatabaseForImport(
       const existingDb = probeRequest.result;
       const currentVersion = existingDb.version;
       const existingStoreNames = Array.from(existingDb.objectStoreNames);
+
+      // Collect the indexes each existing store already has, so a
+      // missing index can trigger the same version bump as a new store.
+      const existingIndexes = new Map<string, Set<string>>();
+      for (const storeName of Object.keys(schema)) {
+        if (existingStoreNames.includes(storeName)) {
+          const indexNames = existingDb.transaction(storeName).objectStore(storeName).indexNames;
+          existingIndexes.set(storeName, new Set(Array.from(indexNames)));
+        }
+      }
       existingDb.close();
 
       // Check if we need to add any new stores
       const backupStoreNames = Object.keys(schema);
       const needsNewStores = backupStoreNames.some((name) => !existingStoreNames.includes(name));
 
-      if (!needsNewStores) {
+      // Or any indexes that the backup has but an existing store lacks
+      const needsNewIndexes = Object.entries(schema).some(([storeName, storeSchema]) => {
+        const presentIndexes = existingIndexes.get(storeName);
+        return (
+          presentIndexes !== undefined &&
+          storeSchema.indexes.some((indexSchema) => !presentIndexes.has(indexSchema.name))
+        );
+      });
+
+      if (!needsNewStores && !needsNewIndexes) {
         // No structural changes needed — just open at the current version
         const openRequest = indexedDB.open(dbName, currentVersion);
 
@@ -299,12 +331,12 @@ async function openDatabaseForImport(
         return;
       }
 
-      // Need to add stores — bump version by 1 to trigger onupgradeneeded
+      // Need to add stores or indexes — bump version by 1 to trigger onupgradeneeded
       const upgradeRequest = indexedDB.open(dbName, currentVersion + 1);
 
       upgradeRequest.onupgradeneeded = () => {
         const db = upgradeRequest.result;
-        createStoresFromSchema(db, schema, strategy);
+        createStoresFromSchema(db, schema, strategy, upgradeRequest.transaction ?? undefined);
       };
 
       upgradeRequest.onsuccess = () => resolve(upgradeRequest.result);
