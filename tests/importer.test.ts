@@ -1236,3 +1236,239 @@ describe('importDB — blocked "overwrite"', () => {
     expect(records.map((r) => r.value)).toEqual([{ id: 2, name: 'Bob' }]);
   });
 });
+
+describe('importDB — pre-flight backup validation', () => {
+  async function createVictimDB(dbName: string): Promise<void> {
+    const db = await createTestDB(dbName, 1, [
+      {
+        name: 'items',
+        keyPath: 'id',
+        records: [
+          { value: { id: 1, name: 'v1' } },
+          { value: { id: 2, name: 'v2' } },
+          { value: { id: 3, name: 'v3' } },
+        ],
+      },
+    ]);
+    db.close();
+  }
+
+  it.each([
+    {
+      label: 'missing schema',
+      makeBackup: () => ({ backupVersion: 1, databaseVersion: 1, stores: {} }),
+    },
+    {
+      label: 'missing stores',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+      }),
+    },
+    {
+      label: 'unsupported backupVersion',
+      makeBackup: () =>
+        buildBackup({
+          backupVersion: 999,
+          schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+          stores: { items: [{ key: 1, value: { id: 1 } }] },
+        }),
+    },
+    {
+      label: 'non-array store records',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+        stores: { items: 'corrupt' },
+      }),
+    },
+    {
+      label: 'malformed store schema indexes',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: 'id', autoIncrement: false, indexes: 'bad' } },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'invalid dotted keyPath syntax',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: 'a..b', autoIncrement: false, indexes: [] } },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'empty array store keyPath',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: [], autoIncrement: false, indexes: [] } },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'autoIncrement with empty-string keyPath',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: '', autoIncrement: true, indexes: [] } },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'autoIncrement with array keyPath',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: { items: { keyPath: ['a', 'b'], autoIncrement: true, indexes: [] } },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'index with array keyPath and multiEntry=true',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: {
+          items: {
+            keyPath: 'id',
+            autoIncrement: false,
+            indexes: [{ name: 'idx', keyPath: ['a', 'b'], unique: false, multiEntry: true }],
+          },
+        },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'duplicate index names in a store',
+      makeBackup: () => ({
+        backupVersion: 1,
+        databaseVersion: 1,
+        schema: {
+          items: {
+            keyPath: 'id',
+            autoIncrement: false,
+            indexes: [
+              { name: 'dup', keyPath: 'a', unique: false, multiEntry: false },
+              { name: 'dup', keyPath: 'b', unique: true, multiEntry: false },
+            ],
+          },
+        },
+        stores: { items: [] },
+      }),
+    },
+    {
+      label: 'null backupData',
+      makeBackup: () => null,
+    },
+  ])('rejects $label before deleting existing database under overwrite', async ({ makeBackup }) => {
+    const dbName = uniqueDBName('preflight-preserve');
+    await createVictimDB(dbName);
+    const openSpy = vi.spyOn(indexedDB, 'open');
+    const deleteSpy = vi.spyOn(indexedDB, 'deleteDatabase');
+    const onBeforeImport = vi.fn().mockResolvedValue(true);
+
+    try {
+      await expect(
+        importDB({
+          dbName,
+          backupData: makeBackup() as unknown as ExportFormat,
+          strategy: 'overwrite',
+          onBeforeImport,
+        }),
+      ).rejects.toThrow();
+
+      expect(onBeforeImport).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(deleteSpy).not.toHaveBeenCalled();
+      const surviving = await readAllFromStore(dbName, 'items');
+      expect(surviving).toHaveLength(3);
+    } finally {
+      openSpy.mockRestore();
+      deleteSpy.mockRestore();
+    }
+  });
+
+  it('rejects unsupported strategy before touching the database', async () => {
+    const dbName = uniqueDBName('invalid-strategy');
+    await createVictimDB(dbName);
+    const openSpy = vi.spyOn(indexedDB, 'open');
+    const deleteSpy = vi.spyOn(indexedDB, 'deleteDatabase');
+    const onBeforeImport = vi.fn().mockResolvedValue(true);
+
+    try {
+      await expect(
+        importDB({
+          dbName,
+          backupData: buildBackup(),
+          strategy: 'replace' as unknown as 'overwrite' | 'merge',
+          onBeforeImport,
+        }),
+      ).rejects.toThrow('Invalid import strategy');
+      expect(onBeforeImport).not.toHaveBeenCalled();
+      expect(openSpy).not.toHaveBeenCalled();
+      expect(deleteSpy).not.toHaveBeenCalled();
+    } finally {
+      openSpy.mockRestore();
+      deleteSpy.mockRestore();
+    }
+  });
+
+  it('accepts index definitions omitting optional multiEntry property', async () => {
+    const dbName = uniqueDBName('optional-multientry');
+    const backup = {
+      backupVersion: 1,
+      databaseName: 'src',
+      databaseVersion: 1,
+      exportedAt: new Date().toISOString(),
+      schema: {
+        items: {
+          keyPath: 'id',
+          autoIncrement: false,
+          indexes: [{ name: 'by-ts', keyPath: 'ts', unique: false }],
+        },
+      },
+      stores: { items: [{ key: 1, value: { id: 1, ts: 42 } }] },
+    } as unknown as ExportFormat;
+
+    await importDB({ dbName, backupData: backup, strategy: 'overwrite' });
+    const records = await readAllFromStore(dbName, 'items');
+    expect(records).toEqual([{ key: 1, value: { id: 1, ts: 42 } }]);
+  });
+
+  it('warns before opening database when stores includes a key missing from schema', async () => {
+    const dbName = uniqueDBName('orphan-warn');
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    try {
+      const backup = buildBackup({
+        databaseVersion: 1,
+        schema: { a: { keyPath: 'id', autoIncrement: false, indexes: [] } },
+        stores: {
+          a: [{ key: 1, value: { id: 1 } }],
+          orphanStore: [{ key: 2, value: { id: 2 } }],
+        },
+      });
+
+      await importDB({ dbName, backupData: backup, strategy: 'overwrite' });
+
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Backup store "orphanStore" is missing from schema and will be skipped during import.',
+      );
+      expect(await readAllFromStore(dbName, 'a')).toHaveLength(1);
+
+      warnSpy.mockClear();
+      await importDB({ dbName, backupData: backup, strategy: 'merge' });
+      expect(warnSpy).toHaveBeenCalledWith(
+        'Backup store "orphanStore" is missing from schema: it will not be created if absent, though records will still merge into an existing store.',
+      );
+    } finally {
+      warnSpy.mockRestore();
+    }
+  });
+});

@@ -1,5 +1,126 @@
 import type { ExportFormat, ImportOptions, ImportSummary, StoreSchema } from '../types/index.js';
-import { deserialize } from '../serialization/index.js';
+import { BACKUP_VERSION, deserialize, isPlainObject } from '../serialization/index.js';
+
+const KEY_PATH_STRING_RE =
+  /^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*(\.[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*)*$/u;
+
+function isValidKeyPathString(value: unknown, allowEmpty: boolean): value is string {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return value === '' ? allowEmpty : KEY_PATH_STRING_RE.test(value);
+}
+
+function isValidKeyPath(value: unknown, allowNull: boolean): boolean {
+  if (value === null) {
+    return allowNull;
+  }
+  if (typeof value === 'string') {
+    return isValidKeyPathString(value, true);
+  }
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((part) => isValidKeyPathString(part, false))
+  );
+}
+
+function validateStoreSchema(storeName: string, storeSchema: unknown): void {
+  if (!isPlainObject(storeSchema)) {
+    throw new TypeError(
+      `Invalid schema for store "${storeName}": expected a plain StoreSchema object.`,
+    );
+  }
+  if (!isValidKeyPath(storeSchema.keyPath, true)) {
+    throw new TypeError(
+      `Invalid keyPath in schema for store "${storeName}": expected a valid keyPath string, non-empty string[], or null.`,
+    );
+  }
+  if (typeof storeSchema.autoIncrement !== 'boolean') {
+    throw new TypeError(
+      `Invalid autoIncrement in schema for store "${storeName}": expected a boolean.`,
+    );
+  }
+  if (
+    storeSchema.autoIncrement &&
+    (storeSchema.keyPath === '' || Array.isArray(storeSchema.keyPath))
+  ) {
+    throw new TypeError(
+      `Invalid schema for store "${storeName}": autoIncrement cannot be used with an empty string or array keyPath.`,
+    );
+  }
+  if (!Array.isArray(storeSchema.indexes)) {
+    throw new TypeError(`Invalid indexes in schema for store "${storeName}": expected an array.`);
+  }
+  const seenIndexNames = new Set<string>();
+  for (const indexSchema of storeSchema.indexes) {
+    if (
+      !isPlainObject(indexSchema) ||
+      typeof indexSchema.name !== 'string' ||
+      !isValidKeyPath(indexSchema.keyPath, false) ||
+      typeof indexSchema.unique !== 'boolean' ||
+      (indexSchema.multiEntry !== undefined && typeof indexSchema.multiEntry !== 'boolean')
+    ) {
+      throw new TypeError(`Invalid index definition in schema for store "${storeName}".`);
+    }
+    if (seenIndexNames.has(indexSchema.name)) {
+      throw new TypeError(
+        `Duplicate index name "${indexSchema.name}" in schema for store "${storeName}".`,
+      );
+    }
+    seenIndexNames.add(indexSchema.name);
+    if (Array.isArray(indexSchema.keyPath) && indexSchema.multiEntry === true) {
+      throw new TypeError(
+        `Invalid index "${indexSchema.name}" in schema for store "${storeName}": multiEntry cannot be true for an array keyPath.`,
+      );
+    }
+  }
+}
+
+function validateBackupEnvelope(backupData: unknown, strategy: unknown): void {
+  if (strategy !== 'overwrite' && strategy !== 'merge') {
+    throw new TypeError(
+      `Invalid import strategy: expected "overwrite" or "merge", received ${String(strategy)}.`,
+    );
+  }
+  if (!isPlainObject(backupData)) {
+    throw new TypeError('Invalid backup data: expected a plain ExportFormat object.');
+  }
+  if (
+    !Number.isSafeInteger(backupData.databaseVersion) ||
+    (backupData.databaseVersion as number) <= 0
+  ) {
+    throw new Error(
+      `Invalid backup database version: expected a positive safe integer, received ${String(backupData.databaseVersion)}.`,
+    );
+  }
+  if (backupData.backupVersion !== BACKUP_VERSION) {
+    throw new Error(
+      `Unsupported backup version: expected ${BACKUP_VERSION}, received ${String(backupData.backupVersion)}.`,
+    );
+  }
+  if (!isPlainObject(backupData.schema)) {
+    throw new TypeError('Invalid backup data: expected "schema" to be a plain object.');
+  }
+  for (const [storeName, storeSchema] of Object.entries(backupData.schema)) {
+    validateStoreSchema(storeName, storeSchema);
+  }
+  if (!isPlainObject(backupData.stores)) {
+    throw new TypeError('Invalid backup data: expected "stores" to be a plain object.');
+  }
+  for (const [storeName, records] of Object.entries(backupData.stores)) {
+    if (!Array.isArray(records)) {
+      throw new TypeError(`Invalid backup store "${storeName}": expected an array of records.`);
+    }
+    for (const record of records) {
+      if (!isPlainObject(record) || !('value' in record)) {
+        throw new TypeError(
+          `Invalid record in backup store "${storeName}": expected a plain object with a "value" field.`,
+        );
+      }
+    }
+  }
+}
 
 /**
  * Build a stable {@link ImportSummary} from a backup envelope and the schema and
@@ -197,7 +318,7 @@ function createStoresFromSchema(
     for (const indexSchema of storeSchema.indexes) {
       store.createIndex(indexSchema.name, indexSchema.keyPath, {
         unique: indexSchema.unique,
-        multiEntry: indexSchema.multiEntry,
+        multiEntry: indexSchema.multiEntry ?? false,
       });
     }
   }
@@ -461,11 +582,9 @@ function insertRecords(
 export async function importDB(options: ImportOptions): Promise<void> {
   const { dbName, backupData, strategy, storeNames, onBeforeImport } = options;
 
-  if (!Number.isSafeInteger(backupData.databaseVersion) || backupData.databaseVersion <= 0) {
-    throw new Error(
-      `Invalid backup database version: expected a positive safe integer, received ${String(backupData.databaseVersion)}.`,
-    );
-  }
+  // Validate the full backup envelope and strategy up front before any
+  // onBeforeImport callback or destructive database deletion under "overwrite".
+  validateBackupEnvelope(backupData, strategy);
 
   // A selection scopes the whole import. Narrowing the schema as well as the records
   // is what keeps a partial restore from quietly recreating the stores the caller
@@ -474,6 +593,16 @@ export async function importDB(options: ImportOptions): Promise<void> {
   const selected = storeNames ? new Set(storeNames) : null;
   const schema = selectStores(backupData.schema, selected);
   const stores = selectStores(backupData.stores, selected);
+
+  for (const storeName of Object.keys(stores)) {
+    if (!Object.prototype.hasOwnProperty.call(schema, storeName)) {
+      console.warn(
+        strategy === 'merge'
+          ? `Backup store "${storeName}" is missing from schema: it will not be created if absent, though records will still merge into an existing store.`
+          : `Backup store "${storeName}" is missing from schema and will be skipped during import.`,
+      );
+    }
+  }
 
   // Give the caller a chance to inspect and reject the backup before any
   // destructive work. This runs before openDatabaseForImport, which deletes the

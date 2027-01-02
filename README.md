@@ -64,14 +64,14 @@ The library is designed to be **framework-agnostic**: it works in any browser en
 
 ## Tech Stack
 
-| Category | Tools |
-| --- | --- |
-| Language | TypeScript 5 |
-| IndexedDB | Native API + [`idb`](https://github.com/jakearchibald/idb) wrapper |
-| Bundler | [`tsup`](https://tsup.egoist.dev/) (ESM + CJS) |
-| Testing | [`vitest`](https://vitest.dev/) + [`happy-dom`](https://github.com/nicedayfor/happy-dom) |
-| Linting | ESLint 9 + TypeScript ESLint |
-| Formatting | Prettier |
+| Category   | Tools                                                                                    |
+| ---------- | ---------------------------------------------------------------------------------------- |
+| Language   | TypeScript 5                                                                             |
+| IndexedDB  | Native API + [`idb`](https://github.com/jakearchibald/idb) wrapper                       |
+| Bundler    | [`tsup`](https://tsup.egoist.dev/) (ESM + CJS)                                           |
+| Testing    | [`vitest`](https://vitest.dev/) + [`happy-dom`](https://github.com/nicedayfor/happy-dom) |
+| Linting    | ESLint 9 + TypeScript ESLint                                                             |
+| Formatting | Prettier                                                                                 |
 
 ---
 
@@ -113,7 +113,7 @@ The library produces a self-describing JSON structure:
       "keyPath": "id",
       "autoIncrement": false,
       "indexes": [
-        { "name": "by-timestamp", "keyPath": "timestamp", "unique": false }
+        { "name": "by-timestamp", "keyPath": "timestamp", "unique": false, "multiEntry": false }
       ]
     }
   },
@@ -135,18 +135,18 @@ The library produces a self-describing JSON structure:
 
 ### Tagged Types
 
-| Source Type | `__type` | Serialized `value` |
-| --- | --- | --- |
-| `Uint8Array` | `"u8"` | Base64-encoded string |
-| `bigint` | `"bigint"` | String representation |
-| `Date` | `"date"` | ISO 8601 string |
-| `ArrayBuffer` | `"buffer"` | Base64-encoded string |
-| Other typed arrays, `DataView` | `"typed_array"` | `{ "type": "<name>", "data": "<base64>" }` |
-| `Set` | `"set"` | Array of serialized items |
-| `Map` | `"map"` | Array of serialized `[key, value]` pairs |
-| `RegExp` | `"regex"` | `{ "source": "...", "flags": "..." }` |
-| Plain object with its own `__type` key | `"object"` | The object's serialized fields (escapes records that would look like a tag) |
-| `NaN`, `Infinity`, `-Infinity`, `-0` | `"number"` | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"` |
+| Source Type                            | `__type`        | Serialized `value`                                                          |
+| -------------------------------------- | --------------- | --------------------------------------------------------------------------- |
+| `Uint8Array`                           | `"u8"`          | Base64-encoded string                                                       |
+| `bigint`                               | `"bigint"`      | String representation                                                       |
+| `Date`                                 | `"date"`        | ISO 8601 string                                                             |
+| `ArrayBuffer`                          | `"buffer"`      | Base64-encoded string                                                       |
+| Other typed arrays, `DataView`         | `"typed_array"` | `{ "type": "<name>", "data": "<base64>" }`                                  |
+| `Set`                                  | `"set"`         | Array of serialized items                                                   |
+| `Map`                                  | `"map"`         | Array of serialized `[key, value]` pairs                                    |
+| `RegExp`                               | `"regex"`       | `{ "source": "...", "flags": "..." }`                                       |
+| Plain object with its own `__type` key | `"object"`      | The object's serialized fields (escapes records that would look like a tag) |
+| `NaN`, `Infinity`, `-Infinity`, `-0`   | `"number"`      | `"NaN"`, `"Infinity"`, `"-Infinity"` or `"-0"`                              |
 
 All other JSON-safe values (strings, finite numbers, booleans, nulls, plain objects, arrays) pass through unchanged.
 
@@ -188,14 +188,14 @@ npm test
 
 ### Available Scripts
 
-| Script | Description |
-| --- | --- |
-| `npm run build` | Bundle the library with tsup (ESM + CJS + type declarations) |
-| `npm test` | Run the test suite with Vitest |
-| `npm run test:watch` | Run tests in watch mode during development |
-| `npm run lint` | Lint source and test files with ESLint |
-| `npm run format` | Auto-format code with Prettier |
-| `npm run format:check` | Check formatting without modifying files |
+| Script                 | Description                                                  |
+| ---------------------- | ------------------------------------------------------------ |
+| `npm run build`        | Bundle the library with tsup (ESM + CJS + type declarations) |
+| `npm test`             | Run the test suite with Vitest                               |
+| `npm run test:watch`   | Run tests in watch mode during development                   |
+| `npm run lint`         | Lint source and test files with ESLint                       |
+| `npm run format`       | Auto-format code with Prettier                               |
+| `npm run format:check` | Check formatting without modifying files                     |
 
 ---
 
@@ -253,7 +253,7 @@ await importDB({
   onBeforeImport: (summary) => {
     return confirm(
       `Restore ${summary.recordCounts.messages ?? 0} messages from ` +
-        `${summary.databaseName}, exported ${summary.exportedAt}?`
+        `${summary.databaseName}, exported ${summary.exportedAt}?`,
     );
   },
 });
