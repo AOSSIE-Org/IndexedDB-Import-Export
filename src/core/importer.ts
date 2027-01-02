@@ -1,14 +1,28 @@
 import type { ExportFormat, ImportOptions, ImportSummary, StoreSchema } from '../types/index.js';
 import { BACKUP_VERSION, deserialize, isPlainObject } from '../serialization/index.js';
 
+const KEY_PATH_STRING_RE =
+  /^[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*(\.[$_\p{ID_Start}][$_\u200C\u200D\p{ID_Continue}]*)*$/u;
+
+function isValidKeyPathString(value: unknown, allowEmpty: boolean): value is string {
+  if (typeof value !== 'string') {
+    return false;
+  }
+  return value === '' ? allowEmpty : KEY_PATH_STRING_RE.test(value);
+}
+
 function isValidKeyPath(value: unknown, allowNull: boolean): boolean {
   if (value === null) {
     return allowNull;
   }
   if (typeof value === 'string') {
-    return true;
+    return isValidKeyPathString(value, true);
   }
-  return Array.isArray(value) && value.every((part) => typeof part === 'string');
+  return (
+    Array.isArray(value) &&
+    value.length > 0 &&
+    value.every((part) => isValidKeyPathString(part, false))
+  );
 }
 
 function validateStoreSchema(storeName: string, storeSchema: unknown): void {
@@ -19,7 +33,7 @@ function validateStoreSchema(storeName: string, storeSchema: unknown): void {
   }
   if (!isValidKeyPath(storeSchema.keyPath, true)) {
     throw new TypeError(
-      `Invalid keyPath in schema for store "${storeName}": expected string, string[], or null.`,
+      `Invalid keyPath in schema for store "${storeName}": expected a valid keyPath string, non-empty string[], or null.`,
     );
   }
   if (typeof storeSchema.autoIncrement !== 'boolean') {
@@ -27,18 +41,38 @@ function validateStoreSchema(storeName: string, storeSchema: unknown): void {
       `Invalid autoIncrement in schema for store "${storeName}": expected a boolean.`,
     );
   }
+  if (
+    storeSchema.autoIncrement &&
+    (storeSchema.keyPath === '' || Array.isArray(storeSchema.keyPath))
+  ) {
+    throw new TypeError(
+      `Invalid schema for store "${storeName}": autoIncrement cannot be used with an empty string or array keyPath.`,
+    );
+  }
   if (!Array.isArray(storeSchema.indexes)) {
     throw new TypeError(`Invalid indexes in schema for store "${storeName}": expected an array.`);
   }
+  const seenIndexNames = new Set<string>();
   for (const indexSchema of storeSchema.indexes) {
     if (
       !isPlainObject(indexSchema) ||
       typeof indexSchema.name !== 'string' ||
       !isValidKeyPath(indexSchema.keyPath, false) ||
       typeof indexSchema.unique !== 'boolean' ||
-      typeof indexSchema.multiEntry !== 'boolean'
+      (indexSchema.multiEntry !== undefined && typeof indexSchema.multiEntry !== 'boolean')
     ) {
       throw new TypeError(`Invalid index definition in schema for store "${storeName}".`);
+    }
+    if (seenIndexNames.has(indexSchema.name)) {
+      throw new TypeError(
+        `Duplicate index name "${indexSchema.name}" in schema for store "${storeName}".`,
+      );
+    }
+    seenIndexNames.add(indexSchema.name);
+    if (Array.isArray(indexSchema.keyPath) && indexSchema.multiEntry === true) {
+      throw new TypeError(
+        `Invalid index "${indexSchema.name}" in schema for store "${storeName}": multiEntry cannot be true for an array keyPath.`,
+      );
     }
   }
 }
@@ -284,7 +318,7 @@ function createStoresFromSchema(
     for (const indexSchema of storeSchema.indexes) {
       store.createIndex(indexSchema.name, indexSchema.keyPath, {
         unique: indexSchema.unique,
-        multiEntry: indexSchema.multiEntry,
+        multiEntry: indexSchema.multiEntry ?? false,
       });
     }
   }
@@ -563,7 +597,9 @@ export async function importDB(options: ImportOptions): Promise<void> {
   for (const storeName of Object.keys(stores)) {
     if (!Object.prototype.hasOwnProperty.call(schema, storeName)) {
       console.warn(
-        `Backup store "${storeName}" is missing from schema and will be skipped during import.`,
+        strategy === 'merge'
+          ? `Backup store "${storeName}" is missing from schema: it will not be created if absent, though records will still merge into an existing store.`
+          : `Backup store "${storeName}" is missing from schema and will be skipped during import.`,
       );
     }
   }
